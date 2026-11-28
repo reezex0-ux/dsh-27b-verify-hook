@@ -1,0 +1,99 @@
+# Minimal headless DeepSeek Harness (dsh) preset tuned for local 27B-32B models.
+# Keeps reasoning effort unset (avoiding 65K thinking blowouts) and caps maxTokens at 32768.
+
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: llm-pi-ai
+  config:
+    providers:
+      local-openai:
+        displayName: Local OpenAI-Compatible LLM
+        apiKeyEnv: LOCAL_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:11434/v1
+        compat:
+          thinkingFormat: openai
+          supportsReasoningEffort: true
+        models:
+          - id: local-default
+            name: Local 27B-32B Model (128K)
+            contextWindow: 131072
+            maxTokens: 32768
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              max: max
+- id: agent-default-model
+  config:
+    provider: local-openai
+    model: local-default
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are a helpful software engineer assistant.
+      Use grep/glob and read to inspect code, edit/write for targeted changes, and bash to run tests and commands.
+      Batch independent read and search tool calls in a single turn instead of one per turn.
+      Keep thinking concise and act incrementally: for large deliverables, write small modular source files
+      (under ~250 lines per write call) and assemble them with a build script rather than emitting one giant file
+      in a single turn.
+- id: bash-sandbox
+  config:
+    timeoutMs: 300000
+- id: tool-fs
+  config:
+    read: true
+    readImage: true
+    write: true
+    edit: true
+    applyPatch: false
+- id: tool-fs-search
+  disabled: false
+- id: tool-jobs
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: agent-instructions
+  config:
+    maxBytes: 16384
+- id: tool-result-pruner
+  config:
+    thresholdChars: 6144
+    headChars: 3072
+    tailChars: 1024
+- id: repeat-tool-reminder
+  config:
+    thresholds:
+      - 2
+      - 4
+      - 6
+    argumentsPreviewChars: 400
+- insert:
+    - id: verify-hook-27b
+      name: '@local/dsh-27b-verify-hook'

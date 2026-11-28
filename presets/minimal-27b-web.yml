@@ -1,0 +1,113 @@
+# Minimal web-profile Cordis patch for DeepSeek Harness (dsh) tuned for local 27B-32B models.
+# Copy into ~/.dsh/profiles/web/cordis.patch.yml and set baseURL / apiKeyEnv to match your server.
+
+- id: llm-pi-ai
+  config:
+    providers:
+      local-openai:
+        displayName: Local OpenAI-Compatible LLM
+        apiKeyEnv: LOCAL_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:11434/v1
+        compat:
+          thinkingFormat: openai
+          supportsReasoningEffort: true
+        models:
+          - id: local-default
+            name: Local 27B-32B Model (128K)
+            contextWindow: 131072
+            maxTokens: 32768
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              max: max
+
+- id: agent-preset-registry
+  config:
+    default: minimal-27b
+
+- insert:
+    - id: preset-minimal-27b
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: minimal-27b
+        order: 1
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are a helpful software engineer assistant.
+                Use grep/glob and read to inspect code, edit/write for targeted changes, and bash to run tests and commands.
+                Batch independent read and search tool calls in a single turn instead of one per turn.
+                Keep thinking concise and act incrementally: for large deliverables, write small modular source files
+                (under ~250 lines per write call) and assemble them with a build script rather than emitting one giant file
+                in a single turn.
+              complete: true
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 16384
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: true
+              edit: true
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-session-query
+            name: '@deepseek-ai/dsh-tool-session-query'
+          - id: verify-hook-27b
+            name: '@local/dsh-27b-verify-hook'
+          - id: repeat-tool-reminder
+            name: '@deepseek-ai/dsh-repeat-tool-reminder'
+            config:
+              thresholds:
+                - 2
+                - 4
+                - 6
+              argumentsPreviewChars: 400
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6144
+                  headChars: 3072
+                  tailChars: 1024
+          - id: persistent-shell
+            name: cordis:group
+            group: true
+            isolate:
+              terminals: true
+            config:
+              - id: pty
+                name: '@deepseek-ai/dsh-terminal'
+              - id: terminal-bash
+                name: '@deepseek-ai/dsh-terminal-bash'
+                config:
+                  timeoutMs: 300000
+              - id: persistent-bash
+                name: '@deepseek-ai/dsh-tool-bash-persistent'
+                config:
+                  timeoutMs: 300000
