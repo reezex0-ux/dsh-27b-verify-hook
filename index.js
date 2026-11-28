@@ -13,14 +13,10 @@ export const name = 'verify-hook-27b'
 const CHECK_TIMEOUT_MS = 5000
 const MAX_ERROR_LINES = 12
 const MAX_ERROR_CHARS = 1000
+const MAX_STEP_TEXT_CHARS = 12000
 
-const EDIT_TOOL_PATTERNS = [
-  /^mcp__hashline__(patch|write|rename_file)$/,
-  /^(edit|write|str_replace_editor|apply_patch)$/,
-]
-
-const VERIFY_CMD_RE =
-  /\b(pytest|vitest|jest|tsc|pyright|mypy|ruff|flake8|eslint|cargo\s+(check|test)|go\s+test|unittest|node\s+--test|python3?\s+.*test|npm\s+(test|run\s+(test|lint|typecheck|check|build))|pnpm\s+(test|run\s+(test|lint|typecheck|check|build)))\b/
+const EDIT_TOOL_RE = /^(edit|write|str_replace_editor|apply_patch)$/
+const EXPLORATION_ONLY_EXES = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ls', 'cat', 'head', 'tail', 'sed', 'awk', 'find', 'wc', 'pwd', 'stat', 'file', 'tree'])
 
 const DEFAULT_REPETITION_PATTERNS = [
   /the model kept repeating itself/i,
@@ -72,28 +68,81 @@ function truncateError(raw) {
   return lines.length > MAX_ERROR_CHARS ? `${lines.slice(0, MAX_ERROR_CHARS)}…` : lines
 }
 
-function extractEditedPath(toolName, args) {
+function extractFilePath(args) {
   if (!args || typeof args !== 'object') return null
-  if (toolName === 'mcp__hashline__patch' && args.dry_run === true) return null
-  if (toolName === 'mcp__hashline__rename_file') {
-    return typeof args.dst === 'string' ? args.dst : null
-  }
-  for (const key of ['file', 'file_path', 'path']) {
+  for (const key of ['file_path', 'path', 'file']) {
     if (typeof args[key] === 'string' && args[key].trim()) return args[key].trim()
   }
   return null
 }
 
-function isEditTool(toolName) {
-  return EDIT_TOOL_PATTERNS.some((re) => re.test(toolName))
+/**
+ * Gateway-agnostic repetition detector for assistant text.
+ * Catches: (a) gateway repetition-stop notices, (b) >=5 identical non-trivial lines,
+ * or (c) inline repeated 30-120 char chunks appearing >=4 times consecutively.
+ */
+export function detectTextRepetition(text, patterns = DEFAULT_REPETITION_PATTERNS) {
+  if (typeof text !== 'string' || !text) return false
+  if (patterns.some((re) => re.test(text))) return true
+
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length >= 20)
+  if (lines.length >= 5) {
+    const counts = new Map()
+    for (const l of lines) {
+      const n = (counts.get(l) || 0) + 1
+      if (n >= 5) return true
+      counts.set(l, n)
+    }
+  }
+
+  const tail = text.slice(-1200)
+  if (tail.length >= 160 && /(.{30,120})\1{3,}/s.test(tail)) {
+    return true
+  }
+  return false
 }
 
 /**
- * Extract likely target file paths written by shell commands like:
- *   cat > src/app.js << 'EOF'
- *   cat << 'EOF' > src/app.js
- *   tee src/app.py << 'EOF'
+ * When `edit` fails due to a mismatch, locate the closest matching anchor line in the file
+ * and return a compact ±12-line numbered excerpt so the model can fix the target in 1 turn.
  */
+export function buildEditFailureHint(absPath, args) {
+  if (!absPath || !existsSync(absPath)) return null
+  try {
+    if (!statSync(absPath).isFile()) return null
+    const rawOld = args?.old_string ?? args?.oldText ?? args?.target ?? args?.old_str
+    if (typeof rawOld !== 'string' || !rawOld.trim()) return null
+
+    const anchors = rawOld
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length >= 6)
+    if (anchors.length === 0) return null
+
+    const fileLines = readFileSync(absPath, 'utf8').split(/\r?\n/)
+    let bestIdx = -1
+    for (const anchor of anchors) {
+      const idx = fileLines.findIndex((fl) => fl.trim() === anchor || fl.includes(anchor))
+      if (idx !== -1) {
+        bestIdx = idx
+        break
+      }
+    }
+    if (bestIdx === -1) return null
+
+    const start = Math.max(0, bestIdx - 6)
+    const end = Math.min(fileLines.length, bestIdx + 16)
+    const excerpt = fileLines
+      .slice(start, end)
+      .map((l, i) => `${start + i + 1}: ${l}`)
+      .join('\n')
+    const capped = excerpt.length > 1400 ? `${excerpt.slice(0, 1400)}…` : excerpt
+    return `[edit-heal] Edit target did not match ${absPath} exactly. Actual lines ${start + 1}-${end} around closest match:\n${capped}`
+  } catch {
+    return null
+  }
+}
+
 export function extractBashWritePaths(cmdStr) {
   if (typeof cmdStr !== 'string' || !cmdStr.trim()) return []
   const firstLine = cmdStr.split(/\r?\n/, 1)[0]
@@ -114,20 +163,14 @@ export function extractBashWritePaths(cmdStr) {
   return [...found]
 }
 
-/**
- * Normalize a read-only/check shell command into a coarse signature so minor flag tweaks
- * (e.g. changing --virtual-time-budget=20000 to 30000) still register as the same loop.
- */
 export function extractBashSignature(cmdStr) {
   if (typeof cmdStr !== 'string') return ''
   let s = cmdStr.split(/\r?\n/, 1)[0].trim()
   if (!s) return ''
 
-  // Strip leading env assignments or "cd ... &&" prefixes
   s = s.replace(/^(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '')
   s = s.replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*/, '')
 
-  // Extract first token (supporting quoted paths like "/Applications/Brave Browser.app/.../Brave Browser")
   let exe = ''
   let rest = ''
   const quoted = s.match(/^["']([^"']+)["'](.*)$/)
@@ -141,7 +184,6 @@ export function extractBashSignature(cmdStr) {
     rest = bare[2].trim()
   }
 
-  // Include script or subcommand for generic runners
   if (['python', 'python3', 'node', 'npm', 'pnpm', 'cargo', 'go', 'git', 'bash', 'sh'].includes(exe)) {
     const sub = rest.match(/^(?:-[a-zA-Z]+\s+)*([A-Za-z0-9_./-]+)/)
     if (sub && !sub[1].startsWith('-')) {
@@ -154,7 +196,6 @@ export function extractBashSignature(cmdStr) {
 function isLikelyBashWrite(cmdStr) {
   if (typeof cmdStr !== 'string') return false
   if (extractBashWritePaths(cmdStr).length > 0) return true
-  if (VERIFY_CMD_RE.test(cmdStr)) return false
   return /(?:^|[\s;|&])(?:cat\s+.*>|tee\s|sed\s+-i|mv\s|cp\s|rm\s|mkdir\s|python3?\s+.*(?:write_text|open\([^)]*['"][wa]))/.test(
     cmdStr,
   )
@@ -277,97 +318,22 @@ export async function runQuickCheck(absPath, options = {}) {
   return null
 }
 
-function findProjectRoot(startDir) {
-  const home = resolve(homedir())
-  const stopAt = new Set(['/', dirname(home), home, join(home, 'workspaces')])
-  let cur = resolve(startDir)
-  for (let depth = 0; depth < 6; depth++) {
-    if (
-      existsSync(join(cur, 'package.json')) ||
-      existsSync(join(cur, 'pyproject.toml')) ||
-      existsSync(join(cur, 'pytest.ini')) ||
-      existsSync(join(cur, 'tsconfig.json')) ||
-      existsSync(join(cur, 'Cargo.toml')) ||
-      existsSync(join(cur, 'go.mod')) ||
-      existsSync(join(cur, '.git')) ||
-      existsSync(join(cur, 'tests'))
-    ) {
-      return cur
-    }
-    if (stopAt.has(cur)) break
-    const parent = dirname(cur)
-    if (parent === cur) break
-    cur = parent
-  }
-  return null
-}
-
-export function detectProjectVerifyCommands(filePath) {
-  const root = findProjectRoot(dirname(filePath))
-  if (!root) return null
-
-  const cmds = []
-  const pkgPath = join(root, 'package.json')
-  if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
-      const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {}
-      const runner = existsSync(join(root, 'pnpm-lock.yaml')) ? 'pnpm' : 'npm run'
-      for (const scriptName of ['typecheck', 'check', 'lint', 'test']) {
-        if (typeof scripts[scriptName] === 'string' && !scripts[scriptName].includes('no test specified')) {
-          cmds.push(scriptName === 'test' && runner === 'npm run' ? 'npm test' : `${runner} ${scriptName}`)
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (existsSync(join(root, 'tsconfig.json')) && existsSync(join(root, 'node_modules', '.bin', 'tsc'))) {
-    if (!cmds.some((c) => c.includes('typecheck') || c.includes('tsc'))) {
-      cmds.push('./node_modules/.bin/tsc --noEmit')
-    }
-  }
-
-  if (existsSync(join(root, 'pyproject.toml')) || existsSync(join(root, 'pytest.ini'))) {
-    const venvPytest = join(root, '.venv', 'bin', 'pytest')
-    cmds.push(existsSync(venvPytest) ? `${venvPytest} -q` : 'pytest -q')
-  } else if (existsSync(join(root, 'tests'))) {
-    cmds.push('python3 -m unittest discover -s tests')
-  }
-
-  if (existsSync(join(root, 'Cargo.toml'))) cmds.push('cargo check')
-  if (existsSync(join(root, 'go.mod'))) cmds.push('go test ./...')
-
-  const unique = [...new Set(cmds)].slice(0, 3)
-  if (unique.length === 0) return null
-  return { root, commands: unique }
-}
-
 function makeAgentState() {
   return {
     turn: -1,
-    editedFiles: new Set(),
-    verifiedAfterLastEdit: false,
-    lastVerifyCommands: [],
-    lastProjectRoot: null,
-    // Recovery counters reset per user turn
     emptyRecoveries: 0,
     truncationRecoveries: 0,
     repeatRecoveries: 0,
     consecutiveRepeats: 0,
-    // Unmodified similar-bash loop tracker
     unmodifiedBashSig: null,
     unmodifiedBashCount: 0,
     loopHintEmitted: false,
-    // Last assistant stream telemetry
     stepHasText: false,
     stepHasThinking: false,
     stepHasToolCall: false,
     stepTruncated: false,
     stepRepeated: false,
-    // Per-session hinted project roots for post-edit hint
-    hintedRoots: new Set(),
+    stepTextBuf: '',
   }
 }
 
@@ -380,6 +346,7 @@ export function apply(ctx, rawConfig = {}) {
     unmodifiedBashLoopThreshold: rawConfig.unmodifiedBashLoopThreshold ?? 5,
     checkBashWrites: rawConfig.checkBashWrites !== false,
     checkHtmlScripts: rawConfig.checkHtmlScripts !== false,
+    enableEditHeal: rawConfig.enableEditHeal !== false,
     repetitionPatterns: Array.isArray(rawConfig.repetitionPatterns)
       ? rawConfig.repetitionPatterns.map((p) => (p instanceof RegExp ? p : new RegExp(String(p), 'i')))
       : DEFAULT_REPETITION_PATTERNS,
@@ -399,8 +366,6 @@ export function apply(ctx, rawConfig = {}) {
   function resetTurn(st, turn) {
     if (st.turn !== turn) {
       st.turn = turn
-      st.editedFiles.clear()
-      st.verifiedAfterLastEdit = false
       st.emptyRecoveries = 0
       st.truncationRecoveries = 0
       st.repeatRecoveries = 0
@@ -433,7 +398,6 @@ export function apply(ctx, rawConfig = {}) {
     return resolve(baseCwd, rawPath)
   }
 
-  // Track user-turn boundaries
   ctx.on('agent/pre-step', async ({ agent, messages, turn }, next) => {
     const st = getState(agent)
     if (Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')) {
@@ -442,7 +406,6 @@ export function apply(ctx, rawConfig = {}) {
     return next()
   })
 
-  // Observe assistant stream to detect thinking-only, max-tokens truncation, and repetition-guard stops
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (!agent || !frame) return
     const st = getState(agent)
@@ -453,15 +416,17 @@ export function apply(ctx, rawConfig = {}) {
       st.stepHasToolCall = false
       st.stepTruncated = false
       st.stepRepeated = false
+      st.stepTextBuf = ''
       return
     }
     if (frame.type === 'chunk' && frame.chunk) {
       const ch = frame.chunk
       const ctype = String(ch.type || '')
-      if (ctype.includes('text') && typeof (ch.text ?? ch.delta) === 'string' && (ch.text ?? ch.delta).trim()) {
+      if (ctype.includes('text') && typeof (ch.text ?? ch.delta) === 'string') {
         const t = ch.text ?? ch.delta
-        st.stepHasText = true
-        if (cfg.repetitionPatterns.some((re) => re.test(t))) {
+        if (t.trim()) st.stepHasText = true
+        st.stepTextBuf = (st.stepTextBuf + t).slice(-MAX_STEP_TEXT_CHARS)
+        if (!st.stepRepeated && detectTextRepetition(st.stepTextBuf, cfg.repetitionPatterns)) {
           st.stepRepeated = true
         }
       } else if (ctype.includes('think') || ctype.includes('reason')) {
@@ -477,7 +442,6 @@ export function apply(ctx, rawConfig = {}) {
     }
   })
 
-  // Post-tool execution: quick syntax checks (edit/write & bash writes), project hint, and bash-loop detection
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const downstream = await next()
     if (!exec?.agent) return downstream
@@ -489,17 +453,11 @@ export function apply(ctx, rawConfig = {}) {
 
     if (exec.name === 'bash' || exec.name === 'persistent_bash') {
       const cmdStr = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
-      if (VERIFY_CMD_RE.test(cmdStr) && !result?.isError) {
-        st.verifiedAfterLastEdit = true
-      }
-
       const notices = []
       const bashWritten = extractBashWritePaths(cmdStr)
-      if (bashWritten.length > 0 || isLikelyBashWrite(cmdStr)) {
-        st.editedFiles.add(bashWritten[0] || '(via bash)')
-        st.verifiedAfterLastEdit = false
-        resetUnmodifiedBashLoop(st)
 
+      if (bashWritten.length > 0 || isLikelyBashWrite(cmdStr)) {
+        resetUnmodifiedBashLoop(st)
         if (cfg.checkBashWrites && !result?.isError && bashWritten.length > 0) {
           for (const relPath of bashWritten) {
             const absPath = resolveAgentPath(exec.agent, relPath)
@@ -511,7 +469,8 @@ export function apply(ctx, rawConfig = {}) {
         }
       } else if (cfg.unmodifiedBashLoopThreshold > 0) {
         const sig = extractBashSignature(cmdStr)
-        if (sig) {
+        const baseExe = sig.split(':', 1)[0]
+        if (sig && !EXPLORATION_ONLY_EXES.has(baseExe)) {
           if (sig === st.unmodifiedBashSig) {
             st.unmodifiedBashCount += 1
           } else {
@@ -538,36 +497,34 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
 
-    if (result?.isError) return downstream
-    if (!isEditTool(exec.name)) return downstream
+    // Self-healing excerpt on `edit` mismatch failure
+    if (result?.isError && exec.name === 'edit' && cfg.enableEditHeal) {
+      const rawPath = extractFilePath(exec.arguments)
+      if (rawPath) {
+        const absPath = resolveAgentPath(exec.agent, rawPath)
+        const healMsg = buildEditFailureHint(absPath, exec.arguments)
+        if (healMsg) {
+          return {
+            ...downstream,
+            additionalContexts: [makeNotice(healMsg, 'edit mismatch excerpt'), ...(downstream.additionalContexts ?? [])],
+          }
+        }
+      }
+      return downstream
+    }
 
-    const rawPath = extractEditedPath(exec.name, exec.arguments)
+    if (result?.isError || !EDIT_TOOL_RE.test(exec.name)) return downstream
+
+    const rawPath = extractFilePath(exec.arguments)
     if (!rawPath) return downstream
 
     const absPath = resolveAgentPath(exec.agent, rawPath)
-    st.editedFiles.add(absPath)
-    st.verifiedAfterLastEdit = false
     resetUnmodifiedBashLoop(st)
 
     const notices = []
     const checkErr = await runQuickCheck(absPath, { checkHtmlScripts: cfg.checkHtmlScripts })
     if (checkErr) {
       notices.push(makeNotice(`[auto-check] ${checkErr}`, 'syntax check failed'))
-    }
-
-    const detected = detectProjectVerifyCommands(absPath)
-    if (detected) {
-      st.lastProjectRoot = detected.root
-      st.lastVerifyCommands = detected.commands
-      if (!st.hintedRoots.has(detected.root)) {
-        st.hintedRoots.add(detected.root)
-        notices.push(
-          makeNotice(
-            `[auto-verify hint] Project verification commands in ${detected.root}: ${detected.commands.join(' | ')}.`,
-            'verify command hint',
-          ),
-        )
-      }
     }
 
     if (notices.length === 0) return downstream
@@ -577,14 +534,12 @@ export function apply(ctx, rawConfig = {}) {
     }
   })
 
-  // Stop-boundary safety-net recoveries via official agent.steer() (no verify-on-stop gate)
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
     if (!agent || signal?.aborted || typeof agent.steer !== 'function') return
     const st = getState(agent)
     if (st.turn !== turn) return
 
-    // Gate 3: gateway repetition-guard stop recovery with consecutive escalation
-    // Checked before Gate 1 because some gateways also report finish_reason=length on repetition cutoff.
+    // Gate 3: repetition-guard & gateway-agnostic repetition recovery with consecutive escalation
     if (st.stepRepeated) {
       st.consecutiveRepeats += 1
       if (
@@ -594,15 +549,14 @@ export function apply(ctx, rawConfig = {}) {
         st.repeatRecoveries += 1
         const msg =
           st.consecutiveRepeats === 1
-            ? '[recovery] Your previous response was stopped by the repetition guard. Rewrite that step cleanly and concisely without repeating lines or lists, calling tools directly.'
-            : '[recovery] Your response hit the repetition guard twice in a row. Stop repeating the same pattern or long attribute list—switch to a shorter approach, a CLI one-liner, or a small modular file (<200 lines).'
+            ? '[recovery] Your previous response was stopped due to repetition. Rewrite that step cleanly and concisely without repeating lines or lists, calling tools directly.'
+            : '[recovery] Your response repeated twice in a row. Stop repeating the same pattern or long attribute list—switch to a shorter approach, a CLI one-liner, or a small modular file (<200 lines).'
         agent.steer(makeNotice(msg, 'repetition recovery'))
       }
-      // On 3rd+ consecutive repeat, allow clean stop rather than burning tokens in a poisoned-history attractor.
       return
     }
 
-    // Gate 1: max-tokens truncation recovery (differentiates thinking blowout vs code/tool truncation)
+    // Gate 1: max-tokens truncation recovery
     if (st.stepTruncated && st.truncationRecoveries < cfg.maxTruncationRecoveries) {
       st.truncationRecoveries += 1
       const isThinkingBlowout = st.stepHasThinking && !st.stepHasToolCall && !st.stepHasText

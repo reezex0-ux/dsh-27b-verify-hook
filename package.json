@@ -1,8 +1,8 @@
 {
   "name": "dsh-27b-verify-hook",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
-  "description": "Zero-noise Cordis plugin for DeepSeek Harness (dsh) tuned for local 27B-32B models: post-edit syntax checks (incl. bash writes & HTML inline scripts), max-token/thinking-only/repetition-guard recovery, and unmodified bash loop hints.",
+  "description": "Zero-noise Cordis plugin, A/B benchmark suite, and log analyzer for DeepSeek Harness (dsh) tuned for local 27B-32B models.",
   "license": "MIT",
   "exports": {
     ".": "./index.js"
@@ -10,6 +10,9 @@
   "files": [
     "index.js",
     "presets/",
+    "scripts/",
+    "bench/",
+    "MAINTENANCE.md",
     "README.md",
     "README.ko.md",
     "LICENSE"

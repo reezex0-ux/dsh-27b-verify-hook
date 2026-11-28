@@ -6,6 +6,8 @@ import test from 'node:test'
 
 import {
   apply,
+  buildEditFailureHint,
+  detectTextRepetition,
   extractBashSignature,
   extractBashWritePaths,
   runQuickCheck,
@@ -66,6 +68,29 @@ test('extractBashSignature normalizes quoted browser paths and python scripts', 
   assert.equal(extractBashSignature('cd /repo && python3 scripts/deck_verify.py deck.html 10'), 'python3:deck_verify.py')
 })
 
+test('detectTextRepetition catches gateway messages, repeated lines, and inline loops without false positives', () => {
+  assert.equal(detectTextRepetition('(The answer was stopped: the model kept repeating itself.)'), true)
+  const repeatedLines = Array(5).fill('opts.notdef_outline = True # repeated config line').join('\n')
+  assert.equal(detectTextRepetition(repeatedLines), true)
+  const inlineLoop = "'Curve','CurvePath','CatmullRomCurve3','TubeGeometry',".repeat(4)
+  assert.equal(detectTextRepetition(inlineLoop), true)
+  assert.equal(detectTextRepetition('function add(a, b) {\n  return a + b;\n}\nconsole.log(add(1, 2));'), false)
+})
+
+test('buildEditFailureHint returns numbered excerpt around closest matching line', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-heal-test-'))
+  try {
+    const f = join(dir, 'service.py')
+    writeFileSync(f, 'def alpha():\n    x = 1\n    y = 2\n    return x + y\n', 'utf8')
+    const hint = buildEditFailureHint(f, { old_string: 'def alpha():\n    x = 999\n' })
+    assert.match(hint, /\[edit-heal\]/)
+    assert.match(hint, /1: def alpha\(\):/)
+    assert.match(hint, /2: {5}x = 1/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('runQuickCheck validates JSON, JS, and HTML inline scripts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-hook-test-'))
   try {
@@ -102,7 +127,6 @@ test('Gate 1 differentiates thinking blowout from code truncation', async () => 
   apply(ctx)
   const agent = createMockAgent()
 
-  // Step 1: thinking blowout (max_tokens with no tool call or text)
   await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
   await ctx.emit('agent/assistant-stream', {
     agent,
@@ -113,7 +137,6 @@ test('Gate 1 differentiates thinking blowout from code truncation', async () => 
   assert.equal(agent.steered.length, 1)
   assert.match(agent.steered[0].content[0].text, /thinking hit max_tokens/i)
 
-  // Step 2: tool/code truncation
   await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
   await ctx.emit('agent/assistant-stream', {
     agent,
@@ -125,26 +148,23 @@ test('Gate 1 differentiates thinking blowout from code truncation', async () => 
   assert.match(agent.steered[1].content[0].text, /smaller modular files/i)
 })
 
-test('Gate 3 escalates consecutive repetition stops and halts on 3rd consecutive repeat', async () => {
+test('Gate 3 escalates gateway-agnostic repetition and halts on 3rd consecutive repeat', async () => {
   const ctx = createMockCtx()
   apply(ctx)
   const agent = createMockAgent()
 
+  const repeatedChunk = Array(5).fill('opts.notdef_outline = True # repeated config line').join('\n')
   for (let i = 1; i <= 3; i++) {
     await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
     await ctx.emit('agent/assistant-stream', {
       agent,
-      frame: {
-        type: 'chunk',
-        chunk: { type: 'text', text: '(The answer was stopped: the model kept repeating itself.)' },
-      },
+      frame: { type: 'chunk', chunk: { type: 'text', text: repeatedChunk } },
     })
     await ctx.emit('agent/turn-stopping', { agent, turn: 1 })
   }
 
-  // 1st -> normal rewrite, 2nd -> escalated strategy switch, 3rd -> stop cleanly (no 3rd steer)
   assert.equal(agent.steered.length, 2)
-  assert.match(agent.steered[0].content[0].text, /repetition guard/i)
+  assert.match(agent.steered[0].content[0].text, /repetition/i)
   assert.match(agent.steered[1].content[0].text, /twice in a row/i)
 })
 
@@ -155,9 +175,8 @@ test('Unmodified similar-bash loop hint fires once at threshold and resets on ed
     apply(ctx, { unmodifiedBashLoopThreshold: 3 })
     const agent = createMockAgent(dir)
 
-    let lastRes = null
     for (const budget of [10000, 20000, 30000, 40000]) {
-      lastRes = await ctx.emitPostExecute(
+      const res = await ctx.emitPostExecute(
         {
           agent,
           name: 'bash',
@@ -168,19 +187,26 @@ test('Unmodified similar-bash loop hint fires once at threshold and resets on ed
         { isError: false },
       )
       if (budget === 30000) {
-        assert.equal(lastRes.additionalContexts.length, 1)
-        assert.match(lastRes.additionalContexts[0].content[0].text, /\[loop-hint\]/)
+        assert.equal(res.additionalContexts.length, 1)
+        assert.match(res.additionalContexts[0].content[0].text, /\[loop-hint\]/)
       } else {
-        assert.equal(lastRes.additionalContexts.length, 0)
+        assert.equal(res.additionalContexts.length, 0)
       }
     }
 
-    // Editing a file resets the loop counter
     const okJs = join(dir, 'ok.js')
     writeFileSync(okJs, 'export const ok = true;\n', 'utf8')
     await ctx.emitPostExecute({ agent, name: 'write', arguments: { file_path: okJs } }, { isError: false })
 
-    // Now bash checks start fresh (1st call does not emit hint)
+    // Read-only exploration commands (grep, ls, cat) must not trigger loop-hint
+    for (let i = 0; i < 5; i++) {
+      const grepRes = await ctx.emitPostExecute(
+        { agent, name: 'bash', arguments: { command: `grep -n "foo${i}" src/app.js` } },
+        { isError: false },
+      )
+      assert.equal(grepRes.additionalContexts.length, 0)
+    }
+
     const afterEdit = await ctx.emitPostExecute(
       {
         agent,
