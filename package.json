@@ -1,6 +1,6 @@
 {
   "name": "dsh-27b-verify-hook",
-  "version": "2.1.0",
+  "version": "2.4.0",
   "type": "module",
   "description": "Zero-noise Cordis plugin, A/B benchmark suite, and log analyzer for DeepSeek Harness (dsh) tuned for local 27B-32B models.",
   "license": "MIT",

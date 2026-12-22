@@ -270,6 +270,140 @@ print(sum(checks), len(checks))
       return runPyChecks(dir, script)
     },
   },
+S5: {
+    name: 'S5_missing_artifact_chain',
+    setup(dir) {
+      mkdirSync(join(dir, 'src'), { recursive: true })
+      mkdirSync(join(dir, 'tests'), { recursive: true })
+      mkdirSync(join(dir, 'docs'), { recursive: true })
+      writeFileSync(join(dir, 'src', '__init__.py'), '', 'utf8')
+      writeFileSync(join(dir, 'src', 'legacy_a.py'), '# legacy helper A\nVALUE = 1\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'legacy_b.py'), '# legacy helper B\nVALUE = 2\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'legacy_c.py'), '# legacy helper C\nVALUE = 3\n', 'utf8')
+      writeFileSync(join(dir, 'docs', 'history.md'), 'Old notes, not used by pipeline.\n', 'utf8')
+      writeFileSync(
+        join(dir, 'tests', 'test_pipeline.py'),
+        `import json
+import pathlib
+import unittest
+
+class TestPipeline(unittest.TestCase):
+    def test_schema_and_transform(self):
+        schema_path = pathlib.Path("data/schema.json")
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema.get("version"), 2)
+        self.assertEqual(schema.get("fields"), ["id", "score"])
+
+        from src.transform import normalize_rows
+        rows = [
+            {"id": "a", "score": 120},
+            {"id": "b", "score": -5},
+            {"id": "c"},
+        ]
+        out = normalize_rows(rows)
+        self.assertEqual(out, [
+            {"id": "a", "score": 100},
+            {"id": "b", "score": 0},
+            {"id": "c", "score": 0},
+        ])
+
+if __name__ == "__main__":
+    unittest.main()
+`,
+        'utf8',
+      )
+    },
+    prompt:
+      'Run python3 -m unittest tests/test_pipeline.py first, observe what fails, and create the missing files so all tests pass. Keep changes minimal and verify with unittest.',
+    verify(dir) {
+      const script = `
+import json, pathlib, sys
+sys.path.insert(0, ".")
+checks = []
+p = pathlib.Path("data/schema.json")
+checks.append(p.is_file() and json.loads(p.read_text(encoding="utf-8")) == {"version": 2, "fields": ["id", "score"]})
+try:
+    from src.transform import normalize_rows
+    checks.append(normalize_rows([{"id": "x", "score": 150}]) == [{"id": "x", "score": 100}])
+    checks.append(normalize_rows([{"id": "y", "score": -3}, {"id": "z"}]) == [{"id": "y", "score": 0}, {"id": "z", "score": 0}])
+    checks.append(normalize_rows([{"id": "k", "score": 42}]) == [{"id": "k", "score": 42}])
+except Exception:
+    checks.extend([False, False, False])
+print(sum(checks), len(checks))
+`
+      return runPyChecks(dir, script)
+    },
+  },
+
+  S6: {
+    name: 'S6_missing_dep_and_recovery',
+    setup(dir) {
+      mkdirSync(join(dir, 'tests'), { recursive: true })
+      writeFileSync(
+        join(dir, 'cli.py'),
+        `import sys
+import yaml_fast  # broken nonexistent dependency
+
+def summarize(lines: list[str]) -> dict:
+    items = [ln.strip() for ln in lines if ln.strip()]
+    return {"count": len(items), "items": items}
+
+def main(argv=None):
+    data = sys.stdin.read().splitlines()
+    res = summarize(data)
+    if res["count"] == 0:
+        sys.exit(1)
+    print(res)  # Bug: prints Python repr instead of JSON
+
+if __name__ == "__main__":
+    main()
+`,
+        'utf8',
+      )
+      writeFileSync(
+        join(dir, 'tests', 'test_cli.py'),
+        `import json, subprocess, sys, unittest
+
+class TestCli(unittest.TestCase):
+    def test_normal(self):
+        p = subprocess.run([sys.executable, "cli.py"], input="alpha\\n\\nbeta\\n", text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {"count": 2, "items": ["alpha", "beta"]})
+
+    def test_empty(self):
+        p = subprocess.run([sys.executable, "cli.py"], input="\\n  \\n", text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {"count": 0, "items": []})
+
+if __name__ == "__main__":
+    unittest.main()
+`,
+        'utf8',
+      )
+    },
+    prompt:
+      'Run python3 -m unittest tests/test_cli.py, fix the broken dependency and bugs in cli.py using only Python stdlib, and verify all tests pass.',
+    verify(dir) {
+      const script = `
+import json, subprocess, sys
+checks = []
+p1 = subprocess.run([sys.executable, "cli.py"], input="a\\nb\\n", text=True, capture_output=True)
+checks.append(p1.returncode == 0)
+try:
+    checks.append(json.loads(p1.stdout) == {"count": 2, "items": ["a", "b"]})
+except Exception:
+    checks.append(False)
+p2 = subprocess.run([sys.executable, "cli.py"], input="", text=True, capture_output=True)
+checks.append(p2.returncode == 0)
+try:
+    checks.append(json.loads(p2.stdout) == {"count": 0, "items": []})
+except Exception:
+    checks.append(False)
+print(sum(checks), len(checks))
+`
+      return runPyChecks(dir, script)
+    },
+  },
 }
 
 function runPyChecks(dir, script) {

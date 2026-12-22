@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -7,9 +7,11 @@ import test from 'node:test'
 import {
   apply,
   buildEditFailureHint,
+  buildEnvironmentBootstrap,
   detectTextRepetition,
   extractBashSignature,
   extractBashWritePaths,
+  extractResultFailure,
   runQuickCheck,
 } from '../index.js'
 
@@ -33,6 +35,16 @@ function createMockCtx() {
         current = await fn(exec, result, async () => current)
       }
       return current
+    },
+    async emitPreStep(payload, baseDecision) {
+      const fns = listeners.get('agent/pre-step') || []
+      let idx = 0
+      const run = async () => {
+        if (idx >= fns.length) return baseDecision
+        const fn = fns[idx++]
+        return fn(payload, run)
+      }
+      return run()
     },
   }
 }
@@ -219,4 +231,223 @@ test('Unmodified similar-bash loop hint fires once at threshold and resets on ed
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// --- v2.2 Zero-Noise Self-Harness Tests ---
+
+test('extractResultFailure detects persistent-bash non-zero exits and classifies missing dep/artifact', () => {
+  const ok = extractResultFailure(
+    { name: 'bash' },
+    { isError: false, content: [{ type: 'text', text: 'OK' }], value: { exitCode: 0 } },
+  )
+  assert.equal(ok.failed, false)
+
+  const dep = extractResultFailure(
+    { name: 'bash' },
+    {
+      isError: false,
+      content: [{ type: 'text', text: "ModuleNotFoundError: No module named 'foo'\n[Command finished with exit code 1]" }],
+    },
+  )
+  assert.equal(dep.failed, true)
+  assert.equal(dep.kind, 'missing_dependency')
+  assert.equal(dep.exitCode, 1)
+
+  const art = extractResultFailure(
+    { name: 'bash' },
+    {
+      isError: false,
+      content: [{ type: 'text', text: "FileNotFoundError: [Errno 2] No such file or directory: 'data/schema.json'\n[exit code: 1]" }],
+    },
+  )
+  assert.equal(art.failed, true)
+  assert.equal(art.kind, 'missing_artifact')
+})
+
+test('missing-artifact and missing-dep fire once per error cycle and escalate on identical repeat failure', async () => {
+  const ctx = createMockCtx()
+  apply(ctx)
+  const agent = createMockAgent()
+
+  const r1 = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'python3 -m unittest' } },
+    {
+      isError: false,
+      content: [{ type: 'text', text: "FileNotFoundError: No such file or directory: 'data/schema.json'\n[Command finished with exit code 1]" }],
+    },
+  )
+  assert.equal(r1.additionalContexts.length, 1)
+  assert.match(r1.additionalContexts[0].content[0].text, /\[missing-artifact\]/)
+
+  // Identical retry without edit -> escalates to [failure-adapt]
+  const r2 = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'python3 -m unittest' } },
+    {
+      isError: false,
+      content: [{ type: 'text', text: "FileNotFoundError: No such file or directory: 'data/schema.json'\n[Command finished with exit code 1]" }],
+    },
+  )
+  assert.equal(r2.additionalContexts.length, 1)
+  assert.match(r2.additionalContexts[0].content[0].text, /\[failure-adapt\]/)
+
+  // After a write, error cycle resets cleanly -> missing-dep can fire if next test hits ModuleNotFoundError
+  await ctx.emitPostExecute({ agent, name: 'write', arguments: { file_path: 'data/schema.json' } }, { isError: false })
+  const r3 = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'python3 -m unittest' } },
+    {
+      isError: false,
+      content: [{ type: 'text', text: "ModuleNotFoundError: No module named 'src.transform'\n[Command finished with exit code 1]" }],
+    },
+  )
+  assert.equal(r3.additionalContexts.length, 1)
+  assert.match(r3.additionalContexts[0].content[0].text, /\[missing-dep\]/)
+})
+
+test('clean read/grep/glob exploration stays zero-noise even over 8 steps', async () => {
+  const ctx = createMockCtx()
+  apply(ctx, { postErrorExploreThreshold: 4 })
+  const agent = createMockAgent()
+
+  for (let i = 0; i < 8; i++) {
+    const res = await ctx.emitPostExecute(
+      { agent, name: i % 2 === 0 ? 'read' : 'grep', arguments: { path: `file_${i}.py` } },
+      { isError: false, content: [{ type: 'text', text: 'ok' }] },
+    )
+    assert.equal(res.additionalContexts.length, 0)
+  }
+})
+
+test('post-error-stall fires ONLY after an error followed by N read/search steps without edits, and resets on write', async () => {
+  const ctx = createMockCtx()
+  apply(ctx, { postErrorExploreThreshold: 3 })
+  const agent = createMockAgent()
+
+  // Trigger a generic test failure (non-zero exit)
+  const failRes = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'pytest' } },
+    { isError: false, content: [{ type: 'text', text: 'AssertionError: 1 != 2\n[Command finished with exit code 1]' }] },
+  )
+  assert.equal(failRes.additionalContexts.length, 0) // 1st generic failure stays zero-noise
+
+  // 2 reads: still silent
+  for (let i = 0; i < 2; i++) {
+    const r = await ctx.emitPostExecute(
+      { agent, name: 'read', arguments: { path: `a_${i}.py` } },
+      { isError: false },
+    )
+    assert.equal(r.additionalContexts.length, 0)
+  }
+
+  // 3rd consecutive read after error without editing -> fires [post-error-stall] once
+  const r3 = await ctx.emitPostExecute(
+    { agent, name: 'grep', arguments: { pattern: 'foo' } },
+    { isError: false },
+  )
+  assert.equal(r3.additionalContexts.length, 1)
+  assert.match(r3.additionalContexts[0].content[0].text, /\[post-error-stall\]/)
+
+  // 4th read does not spam
+  const r4 = await ctx.emitPostExecute(
+    { agent, name: 'read', arguments: { path: 'more.py' } },
+    { isError: false },
+  )
+  assert.equal(r4.additionalContexts.length, 0)
+})
+
+// --- v2.3 Meta-Harness Turn-1 Environment Bootstrapping Tests ---
+
+test('buildEnvironmentBootstrap captures depth-2 files while skipping node_modules and __pycache__', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-boot-test-'))
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    mkdirSync(join(dir, 'node_modules', 'pkg'), { recursive: true })
+    mkdirSync(join(dir, '__pycache__'), { recursive: true })
+    writeFileSync(join(dir, 'README.md'), 'hi\n', 'utf8')
+    writeFileSync(join(dir, 'src', 'app.py'), 'x = 1\n', 'utf8')
+    writeFileSync(join(dir, 'node_modules', 'pkg', 'index.js'), '', 'utf8')
+    writeFileSync(join(dir, '__pycache__', 'app.pyc'), '', 'utf8')
+
+    const snap = buildEnvironmentBootstrap(dir)
+    assert.match(snap, /\[env-bootstrap\]/)
+    assert.match(snap, /src\//)
+    assert.match(snap, /app\.py/)
+    assert.match(snap, /README\.md/)
+    assert.doesNotMatch(snap, /node_modules/)
+    assert.doesNotMatch(snap, /__pycache__/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('agent/pre-step injects env-bootstrap ONCE on turn 1 step 1 and never on later steps or resumed turns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-boot-prestep-'))
+  try {
+    writeFileSync(join(dir, 'main.py'), 'print(1)\n', 'utf8')
+    const ctx = createMockCtx()
+    apply(ctx)
+    const agent = createMockAgent(dir)
+    const userMsg = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'fix bug' }] }
+
+    const d1 = await ctx.emitPreStep(
+      { agent, messages: [userMsg], turn: 1, step: 1 },
+      { kind: 'enter', messages: [userMsg] },
+    )
+    assert.equal(d1.messages.length, 2)
+    assert.match(d1.messages[1].content[0].text, /\[env-bootstrap\]/)
+    assert.match(d1.messages[1].content[0].text, /main\.py/)
+
+    // Step 2 of same turn -> must NOT re-inject
+    const d2 = await ctx.emitPreStep(
+      { agent, messages: [], turn: 1, step: 2 },
+      { kind: 'enter', messages: [{ role: 'tool', content: [] }] },
+    )
+    assert.equal(d2.messages.length, 1)
+
+    // Turn 2 on a resumed/continuing session -> must NOT re-inject
+    const d3 = await ctx.emitPreStep(
+      { agent, messages: [userMsg], turn: 2, step: 1 },
+      { kind: 'enter', messages: [userMsg] },
+    )
+    assert.equal(d3.messages.length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// --- v2.4 Size-Aware Bootstrap & Hang-Timeout Guard Tests ---
+
+test('buildEnvironmentBootstrap annotates large files (>=16KB) without cluttering small files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-boot-large-'))
+  try {
+    mkdirSync(join(dir, 'data'), { recursive: true })
+    writeFileSync(join(dir, 'small.py'), 'print(1)\n', 'utf8')
+    writeFileSync(join(dir, 'data', 'big.ndjson'), 'x'.repeat(24 * 1024), 'utf8')
+
+    const snap = buildEnvironmentBootstrap(dir)
+    assert.match(snap, /- small\.py(?:\r?\n|$)/)
+    assert.doesNotMatch(snap, /small\.py \(/)
+    assert.match(snap, /big\.ndjson \(24 KB — large file: use head\/grep or read offset\/limit\)/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hang-timeout guard fires on job_kill and exit code 124 / signal kills', async () => {
+  const ctx = createMockCtx()
+  apply(ctx)
+  const agent = createMockAgent()
+
+  const r1 = await ctx.emitPostExecute(
+    { agent, name: 'job_kill', arguments: { job_id: 'bash-123' } },
+    { isError: false, content: [{ type: 'text', text: 'cancelled' }] },
+  )
+  assert.equal(r1.additionalContexts.length, 1)
+  assert.match(r1.additionalContexts[0].content[0].text, /\[hang-timeout\]/)
+
+  const r2 = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'timeout 10s pytest' } },
+    { isError: false, content: [{ type: 'text', text: '[Command finished with exit code 124]' }] },
+  )
+  assert.equal(r2.additionalContexts.length, 1)
+  assert.match(r2.additionalContexts[0].content[0].text, /\[hang-timeout\]/)
 })

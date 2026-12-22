@@ -58,6 +58,12 @@ export function analyzeLogText(text, label = 'log') {
       loopHint: 0,
       editHeal: 0,
       recovery: 0,
+      missingArtifact: 0,
+      missingDep: 0,
+      failureAdapt: 0,
+      postErrorStall: 0,
+      envBootstrap: 0,
+      hangTimeout: 0,
     },
     finalReason: null,
   }
@@ -79,6 +85,12 @@ export function analyzeLogText(text, label = 'log') {
     if (rawStr.includes('[loop-hint]')) stats.notices.loopHint += 1
     if (rawStr.includes('[edit-heal]')) stats.notices.editHeal += 1
     if (rawStr.includes('[recovery]')) stats.notices.recovery += 1
+    if (rawStr.includes('[missing-artifact]')) stats.notices.missingArtifact += 1
+    if (rawStr.includes('[missing-dep]')) stats.notices.missingDep += 1
+    if (rawStr.includes('[failure-adapt]')) stats.notices.failureAdapt += 1
+    if (rawStr.includes('[post-error-stall]')) stats.notices.postErrorStall += 1
+    if (rawStr.includes('[env-bootstrap]')) stats.notices.envBootstrap += 1
+    if (rawStr.includes('[hang-timeout]')) stats.notices.hangTimeout += 1
 
     const t = d.type
     if (t === 'status' && d.phase === 'step_start') {

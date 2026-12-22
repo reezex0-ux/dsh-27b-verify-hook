@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -14,13 +14,220 @@ const CHECK_TIMEOUT_MS = 5000
 const MAX_ERROR_LINES = 12
 const MAX_ERROR_CHARS = 1000
 const MAX_STEP_TEXT_CHARS = 12000
+const MAX_BOOTSTRAP_ENTRIES = 40
+const MAX_BOOTSTRAP_CHARS = 1600
+const LARGE_FILE_BYTES = 16 * 1024
+
+const BOOTSTRAP_IGNORE_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.mypy_cache',
+  '.pytest_cache',
+  '.ruff_cache',
+  'dist',
+  'build',
+  'target',
+  '.next',
+  '.cache',
+])
+
+let cachedToolsSummary = null
+
+function probeAvailableTools() {
+  if (cachedToolsSummary !== null) return cachedToolsSummary
+  const probes = [
+    ['python3', ['--version']],
+    ['node', ['-v']],
+    ['git', ['--version']],
+    ['ruff', ['--version']],
+    ['pytest', ['--version']],
+    ['rg', ['--version']],
+  ]
+  const found = []
+  for (const [cmd, args] of probes) {
+    try {
+      const out = execFileSync(cmd, args, {
+        encoding: 'utf8',
+        timeout: 800,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const firstLine = String(out || '').split(/\r?\n/, 1)[0].trim()
+      const verMatch = firstLine.match(/v?\d+\.\d+(?:\.\d+)?/)
+      found.push(verMatch ? `${cmd} ${verMatch[0]}` : cmd)
+    } catch {
+      // tool unavailable
+    }
+  }
+  cachedToolsSummary = found.join(', ')
+  return cachedToolsSummary
+}
+
+/**
+ * Meta-Harness-style Turn-1 environment snapshot.
+ * Runs synchronously in <15ms, strictly bounded in entry count and chars,
+ * and injected ONCE on turn 1 step 1 so the system prompt prefix and KV cache
+ * remain completely untouched across all subsequent steps.
+ */
+function formatFileEntry(fullPath, name, largeFileBytes) {
+  try {
+    const st = statSync(fullPath)
+    if (st.size >= largeFileBytes) {
+      const kb = Math.max(1, Math.round(st.size / 1024))
+      return `${name} (${kb} KB — large file: use head/grep or read offset/limit)`
+    }
+  } catch {
+    // ignore stat errors
+  }
+  return name
+}
+
+export function buildEnvironmentBootstrap(
+  cwd,
+  {
+    maxEntries = MAX_BOOTSTRAP_ENTRIES,
+    maxChars = MAX_BOOTSTRAP_CHARS,
+    largeFileBytes = LARGE_FILE_BYTES,
+    includeTools = true,
+  } = {},
+) {
+  if (!cwd || !existsSync(cwd)) return null
+  try {
+    if (!statSync(cwd).isDirectory()) return null
+  } catch {
+    return null
+  }
+
+  const lines = [
+    '[env-bootstrap] Initial workspace snapshot (captured before step 1 — use this directly instead of redundant initial ls/which calls):',
+    `cwd: ${cwd}`,
+  ]
+
+  if (includeTools) {
+    const tools = probeAvailableTools()
+    if (tools) lines.push(`tools: ${tools}`)
+  }
+
+  if (existsSync(join(cwd, '.git'))) {
+    try {
+      const gitOut = execFileSync('git', ['status', '-sb'], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 500,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim()
+      if (gitOut) {
+        const gl = gitOut.split(/\r?\n/)
+        const preview = gl.slice(0, 5).join(' | ')
+        lines.push(`git: ${preview}${gl.length > 5 ? ` (+${gl.length - 5} more)` : ''}`)
+      }
+    } catch {
+      // ignore git errors
+    }
+  }
+
+  const treeLines = []
+  let omitted = 0
+  try {
+    const top = readdirSync(cwd, { withFileTypes: true })
+      .filter((d) => !BOOTSTRAP_IGNORE_DIRS.has(d.name))
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+
+    for (const entry of top) {
+      if (treeLines.length >= maxEntries) {
+        omitted += 1
+        continue
+      }
+      if (entry.isDirectory()) {
+        treeLines.push(`- ${entry.name}/`)
+        try {
+          const children = readdirSync(join(cwd, entry.name), { withFileTypes: true })
+            .filter((c) => !BOOTSTRAP_IGNORE_DIRS.has(c.name))
+            .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+          for (const child of children) {
+            if (treeLines.length >= maxEntries) {
+              omitted += 1
+              continue
+            }
+            treeLines.push(
+              `  - ${child.isDirectory() ? `${child.name}/` : formatFileEntry(join(cwd, entry.name, child.name), child.name, largeFileBytes)}`,
+            )
+          }
+        } catch {
+          // ignore unreadable subdir
+        }
+      } else {
+        treeLines.push(`- ${formatFileEntry(join(cwd, entry.name), entry.name, largeFileBytes)}`)
+      }
+    }
+  } catch {
+    return null
+  }
+
+  if (treeLines.length === 0) {
+    lines.push('files: (empty directory)')
+  } else {
+    lines.push('files:')
+    lines.push(...treeLines)
+    if (omitted > 0) lines.push(`... (+${omitted} more entries)`)
+  }
+
+  const text = lines.join('\n')
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text
+}
 
 const EDIT_TOOL_RE = /^(edit|write|str_replace_editor|apply_patch)$/
-const EXPLORATION_ONLY_EXES = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ls', 'cat', 'head', 'tail', 'sed', 'awk', 'find', 'wc', 'pwd', 'stat', 'file', 'tree'])
+const EXPLORATION_TOOL_RE = /^(read|read_image|glob|grep)$/
+const EXPLORATION_ONLY_EXES = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'ls',
+  'cat',
+  'head',
+  'tail',
+  'sed',
+  'awk',
+  'find',
+  'wc',
+  'pwd',
+  'stat',
+  'file',
+  'tree',
+])
 
 const DEFAULT_REPETITION_PATTERNS = [
   /the model kept repeating itself/i,
   /stopped:\s*repetition/i,
+]
+
+const EXIT_CODE_PATTERNS = [
+  /\[exit code:\s*(-?\d+)\]/i,
+  /\[Command finished with exit code\s*(-?\d+)\]/i,
+  /\[shell exited:\s*code\s*(-?\d+)\]/i,
+]
+const SIGNAL_MARKER_RE = /\[(?:shell )?killed by signal:\s*([^\]]+)\]/i
+const STOPPED_MARKER_RE = /\[stopped:\s*([^\]]+)\]/i
+
+const MISSING_DEPENDENCY_PATTERNS = [
+  /ModuleNotFoundError\b/i,
+  /No module named\b/i,
+  /ImportError\b/i,
+  /Cannot find module\b/i,
+  /ERR_MODULE_NOT_FOUND\b/i,
+  /command not found\b/i,
+  /No such module\b/i,
+]
+
+const MISSING_ARTIFACT_PATTERNS = [
+  /FileNotFoundError\b/i,
+  /\bENOENT\b/,
+  /No such file or directory/i,
+  /Cannot find path\b/i,
+  /\bdoes not exist\b/i,
 ]
 
 let createUserMessageFn = null
@@ -33,8 +240,34 @@ async function resolveCreateUserMessage() {
     // try sibling global install relative to current Node executable
   }
   const candidates = [
-    join(dirname(process.execPath), '..', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-llm', 'lib', 'index.js'),
-    join(homedir(), '.local', 'opt', 'node24', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-llm', 'lib', 'index.js'),
+    join(
+      dirname(process.execPath),
+      '..',
+      'lib',
+      'node_modules',
+      '@deepseek-ai',
+      'dsh',
+      'node_modules',
+      '@deepseek-ai',
+      'dsh-llm',
+      'lib',
+      'index.js',
+    ),
+    join(
+      homedir(),
+      '.local',
+      'opt',
+      'node24',
+      'lib',
+      'node_modules',
+      '@deepseek-ai',
+      'dsh',
+      'node_modules',
+      '@deepseek-ai',
+      'dsh-llm',
+      'lib',
+      'index.js',
+    ),
   ]
   for (const candidate of candidates) {
     if (!existsSync(candidate)) continue
@@ -74,6 +307,105 @@ function extractFilePath(args) {
     if (typeof args[key] === 'string' && args[key].trim()) return args[key].trim()
   }
   return null
+}
+
+function sortJsonValue(value) {
+  if (Array.isArray(value)) return value.map(sortJsonValue)
+  if (value !== null && typeof value === 'object') {
+    const out = {}
+    for (const k of Object.keys(value).sort()) out[k] = sortJsonValue(value[k])
+    return out
+  }
+  return value
+}
+
+function canonicalFailureKey(exec) {
+  const toolName = String(exec?.name || '')
+  try {
+    return `${toolName}:${JSON.stringify(sortJsonValue(exec?.arguments ?? ''))}`
+  } catch {
+    return `${toolName}:${String(exec?.arguments ?? '')}`
+  }
+}
+
+export function extractResultText(result) {
+  if (!result || typeof result !== 'object') return ''
+  const parts = []
+  if (typeof result.content === 'string') {
+    parts.push(result.content)
+  } else if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (typeof block === 'string') parts.push(block)
+      else if (block && typeof block === 'object' && typeof block.text === 'string') parts.push(block.text)
+    }
+  }
+  if (typeof result.error?.message === 'string' && result.error.message) {
+    parts.push(result.error.message)
+  }
+  if (result.value && typeof result.value === 'object') {
+    for (const field of ['stderr', 'stdout', 'output', 'text', 'error']) {
+      if (typeof result.value[field] === 'string' && result.value[field]) {
+        parts.push(result.value[field])
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Detect tool failures across both `result.isError` and shell non-zero exit
+ * codes (DSH bash/persistent-bash tools report non-zero exits with `isError: false`).
+ */
+export function extractResultFailure(exec, result) {
+  const text = extractResultText(result)
+  let exitCode = typeof result?.value?.exitCode === 'number' ? result.value.exitCode : null
+  if (exitCode === null) {
+    for (const re of EXIT_CODE_PATTERNS) {
+      const m = re.exec(text)
+      if (m) {
+        const n = Number(m[1])
+        if (Number.isInteger(n)) {
+          exitCode = n
+          break
+        }
+      }
+    }
+  }
+  const killedSignal =
+    typeof result?.value?.signal === 'string' && result.value.signal
+      ? result.value.signal
+      : SIGNAL_MARKER_RE.exec(text)?.[1]?.trim() || null
+  const stopped =
+    typeof result?.value?.stopped === 'string' && result.value.stopped
+      ? result.value.stopped
+      : STOPPED_MARKER_RE.exec(text)?.[1]?.trim() || null
+
+  const failed =
+    Boolean(result?.isError) ||
+    (exitCode !== null && exitCode !== 0) ||
+    Boolean(killedSignal) ||
+    Boolean(stopped)
+
+  if (!failed) {
+    return { failed: false, kind: null, exitCode: exitCode ?? 0, text }
+  }
+
+  let kind = 'tool_error'
+  if (MISSING_DEPENDENCY_PATTERNS.some((re) => re.test(text))) {
+    kind = 'missing_dependency'
+  } else if (MISSING_ARTIFACT_PATTERNS.some((re) => re.test(text))) {
+    kind = 'missing_artifact'
+  }
+
+  return {
+    failed: true,
+    kind,
+    exitCode,
+    killedSignal,
+    stopped,
+    toolName: String(exec?.name || ''),
+    text,
+  }
 }
 
 /**
@@ -201,7 +533,12 @@ function isLikelyBashWrite(cmdStr) {
   )
 }
 
+const missingCmds = new Set()
+
 async function execQuiet(cmd, args, cwd) {
+  if (missingCmds.has(cmd)) {
+    return { ok: true, skipped: true, output: '' }
+  }
   try {
     await execFileAsync(cmd, args, {
       cwd,
@@ -211,6 +548,7 @@ async function execQuiet(cmd, args, cwd) {
     return { ok: true, output: '' }
   } catch (err) {
     if (err && err.code === 'ENOENT') {
+      missingCmds.add(cmd)
       return { ok: true, skipped: true, output: '' }
     }
     const out = [err?.stderr, err?.stdout, err?.message].filter(Boolean).join('\n')
@@ -321,6 +659,7 @@ export async function runQuickCheck(absPath, options = {}) {
 function makeAgentState() {
   return {
     turn: -1,
+    envBootstrapped: false,
     emptyRecoveries: 0,
     truncationRecoveries: 0,
     repeatRecoveries: 0,
@@ -328,6 +667,14 @@ function makeAgentState() {
     unmodifiedBashSig: null,
     unmodifiedBashCount: 0,
     loopHintEmitted: false,
+    // v2.2 zero-noise Self-Harness state
+    failedKeys: new Map(), // canonicalFailureKey -> count since last edit
+    sawActionableError: false,
+    postErrorExploreCount: 0,
+    postErrorStallEmitted: false,
+    missingArtifactHinted: false,
+    missingDepHinted: false,
+    // per-step stream state
     stepHasText: false,
     stepHasThinking: false,
     stepHasToolCall: false,
@@ -344,9 +691,18 @@ export function apply(ctx, rawConfig = {}) {
     maxRepeatRecoveries: rawConfig.maxRepeatRecoveries ?? 3,
     maxConsecutiveRepeats: rawConfig.maxConsecutiveRepeats ?? 2,
     unmodifiedBashLoopThreshold: rawConfig.unmodifiedBashLoopThreshold ?? 5,
+    postErrorExploreThreshold: rawConfig.postErrorExploreThreshold ?? 4,
     checkBashWrites: rawConfig.checkBashWrites !== false,
     checkHtmlScripts: rawConfig.checkHtmlScripts !== false,
     enableEditHeal: rawConfig.enableEditHeal !== false,
+    enableMissingArtifactGuard: rawConfig.enableMissingArtifactGuard !== false,
+    enableMissingDepGuard: rawConfig.enableMissingDepGuard !== false,
+    enableFailureAdapt: rawConfig.enableFailureAdapt !== false,
+    enableHangTimeoutGuard: rawConfig.enableHangTimeoutGuard !== false,
+    enableEnvBootstrap: rawConfig.enableEnvBootstrap !== false,
+    bootstrapMaxEntries: rawConfig.bootstrapMaxEntries ?? MAX_BOOTSTRAP_ENTRIES,
+    bootstrapMaxChars: rawConfig.bootstrapMaxChars ?? MAX_BOOTSTRAP_CHARS,
+    bootstrapLargeFileBytes: rawConfig.bootstrapLargeFileBytes ?? LARGE_FILE_BYTES,
     repetitionPatterns: Array.isArray(rawConfig.repetitionPatterns)
       ? rawConfig.repetitionPatterns.map((p) => (p instanceof RegExp ? p : new RegExp(String(p), 'i')))
       : DEFAULT_REPETITION_PATTERNS,
@@ -363,6 +719,15 @@ export function apply(ctx, rawConfig = {}) {
     return st
   }
 
+  function resetErrorCycle(st) {
+    st.failedKeys.clear()
+    st.sawActionableError = false
+    st.postErrorExploreCount = 0
+    st.postErrorStallEmitted = false
+    st.missingArtifactHinted = false
+    st.missingDepHinted = false
+  }
+
   function resetTurn(st, turn) {
     if (st.turn !== turn) {
       st.turn = turn
@@ -373,6 +738,7 @@ export function apply(ctx, rawConfig = {}) {
       st.unmodifiedBashSig = null
       st.unmodifiedBashCount = 0
       st.loopHintEmitted = false
+      resetErrorCycle(st)
     }
   }
 
@@ -382,28 +748,138 @@ export function apply(ctx, rawConfig = {}) {
     st.loopHintEmitted = false
   }
 
-  function resolveAgentPath(agent, rawPath) {
-    if (isAbsolute(rawPath)) return rawPath
-    let baseCwd = process.cwd()
-    try {
-      if (ctx.workingDirectory && typeof ctx.workingDirectory.get === 'function') {
-        const wd = ctx.workingDirectory.get(agent)
-        if (typeof wd === 'string' && wd) baseCwd = wd
-      } else if (typeof agent?.cwd === 'string' && agent.cwd) {
-        baseCwd = agent.cwd
-      }
-    } catch {
-      // fallback to process.cwd()
+  function recordErrorAndBuildNotices(st, exec, failure) {
+    const notices = []
+    st.sawActionableError = true
+    st.postErrorExploreCount = 0
+    st.postErrorStallEmitted = false
+
+    const key = canonicalFailureKey(exec)
+    const priorFails = st.failedKeys.get(key) || 0
+    st.failedKeys.set(key, priorFails + 1)
+
+    if (
+      cfg.enableHangTimeoutGuard &&
+      (failure.exitCode === 124 || Boolean(failure.killedSignal) || Boolean(failure.stopped))
+    ) {
+      notices.push(
+        makeNotice(
+          '[hang-timeout] The command timed out or was terminated while running. Check for blocking waits, deadlocks, or frozen-clock sleeps before re-running, and wrap the next run with a short timeout (e.g. `timeout 20s ...`).',
+          'command timeout guard',
+        ),
+      )
+      return notices
     }
-    return resolve(baseCwd, rawPath)
+
+    if (cfg.enableFailureAdapt && priorFails >= 1) {
+      notices.push(
+        makeNotice(
+          `[failure-adapt] The exact \`${exec.name}\` call failed again (${priorFails + 1}x) with no file edits in between. Do not retry the same command with identical parameters—inspect the error and change the code, parameters, target, or strategy first.`,
+          'repeat failure adaptation',
+        ),
+      )
+      return notices
+    }
+
+    if (cfg.enableMissingDepGuard && failure.kind === 'missing_dependency' && !st.missingDepHinted) {
+      st.missingDepHinted = true
+      notices.push(
+        makeNotice(
+          '[missing-dep] A command failed due to a missing module or tool. Verify the interpreter/PYTHONPATH or create/install the missing dependency immediately—do not keep running code that depends on it.',
+          'missing dependency guard',
+        ),
+      )
+      return notices
+    }
+
+    if (cfg.enableMissingArtifactGuard && failure.kind === 'missing_artifact' && !st.missingArtifactHinted) {
+      st.missingArtifactHinted = true
+      notices.push(
+        makeNotice(
+          '[missing-artifact] A tool call failed due to a missing file or directory. Do not wander through unrelated files—locate the missing artifact and create or build it within 1-2 steps using write/edit or a build command.',
+          'missing artifact guard',
+        ),
+      )
+      return notices
+    }
+
+    return notices
   }
 
-  ctx.on('agent/pre-step', async ({ agent, messages, turn }, next) => {
+  function maybePostErrorExploreNotice(st) {
+    if (!st.sawActionableError || cfg.postErrorExploreThreshold <= 0) return null
+    st.postErrorExploreCount += 1
+    if (st.postErrorExploreCount === cfg.postErrorExploreThreshold && !st.postErrorStallEmitted) {
+      st.postErrorStallEmitted = true
+      return makeNotice(
+        `[post-error-stall] You performed ${st.postErrorExploreCount} consecutive read/search steps after an error without editing any file. Stop exploring—apply a concrete write/edit fix now, or conclude and report the blocker.`,
+        'post-error exploration stall',
+      )
+    }
+    return null
+  }
+
+  function resolveAgentCwd(agent) {
+    try {
+      if (agent && typeof agent.cwd === 'string' && agent.cwd) return agent.cwd
+      if (agent?.workspace && typeof agent.workspace.cwd === 'string' && agent.workspace.cwd) {
+        return agent.workspace.cwd
+      }
+      if (agent?.session && typeof agent.session.cwd === 'string' && agent.session.cwd) {
+        return agent.session.cwd
+      }
+    } catch {
+      // fallback below
+    }
+    return process.cwd()
+  }
+
+  function resolveAgentPath(agent, rawPath) {
+    if (isAbsolute(rawPath)) return rawPath
+    return resolve(resolveAgentCwd(agent), rawPath)
+  }
+
+  ctx.on('agent/pre-step', async ({ agent, messages, turn, step }, next) => {
     const st = getState(agent)
-    if (Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')) {
+    const hasUserMsg = Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')
+    if (hasUserMsg) {
       resetTurn(st, turn)
     }
-    return next()
+
+    const decision = await next()
+    if (
+      !cfg.enableEnvBootstrap ||
+      st.envBootstrapped ||
+      !agent ||
+      !decision ||
+      decision.kind === 'reject' ||
+      !Array.isArray(decision.messages) ||
+      decision.messages.length === 0
+    ) {
+      return decision
+    }
+
+    // Inject ONCE on a brand-new session's first user turn/step (never on resumed turns >= 2)
+    if (turn === 1 && step === 1 && hasUserMsg) {
+      st.envBootstrapped = true
+      const alreadyPresent = decision.messages.some((m) =>
+        Array.isArray(m?.content) && m.content.some((b) => typeof b?.text === 'string' && b.text.includes('[env-bootstrap]')),
+      )
+      if (!alreadyPresent) {
+        const snapshot = buildEnvironmentBootstrap(resolveAgentCwd(agent), {
+          maxEntries: cfg.bootstrapMaxEntries,
+          maxChars: cfg.bootstrapMaxChars,
+          largeFileBytes: cfg.bootstrapLargeFileBytes,
+        })
+        if (snapshot) {
+          return {
+            ...decision,
+            messages: [...decision.messages, makeNotice(snapshot, 'environment bootstrap')],
+          }
+        }
+      }
+    }
+    return decision
   })
 
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
@@ -451,26 +927,57 @@ export function apply(ctx, rawConfig = {}) {
       st.consecutiveRepeats = 0
     }
 
+    if (exec.name === 'job_kill' && cfg.enableHangTimeoutGuard) {
+      st.sawActionableError = true
+      st.postErrorExploreCount = 0
+      st.postErrorStallEmitted = false
+      const notice = makeNotice(
+        '[hang-timeout] You cancelled a hung background job. Before re-running it, fix the blocking wait/deadlock (e.g. frozen clock or unreleased lock) and wrap the next test run with a short timeout (e.g. `timeout 20s ...`).',
+        'hung job recovery',
+      )
+      return {
+        ...downstream,
+        additionalContexts: [notice, ...(downstream.additionalContexts ?? [])],
+      }
+    }
+
     if (exec.name === 'bash' || exec.name === 'persistent_bash') {
       const cmdStr = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
       const notices = []
       const bashWritten = extractBashWritePaths(cmdStr)
+      const failure = extractResultFailure(exec, result)
 
       if (bashWritten.length > 0 || isLikelyBashWrite(cmdStr)) {
         resetUnmodifiedBashLoop(st)
+        if (!failure.failed) {
+          resetErrorCycle(st)
+        } else {
+          notices.push(...recordErrorAndBuildNotices(st, exec, failure))
+        }
         if (cfg.checkBashWrites && !result?.isError && bashWritten.length > 0) {
           for (const relPath of bashWritten) {
             const absPath = resolveAgentPath(exec.agent, relPath)
             const checkErr = await runQuickCheck(absPath, { checkHtmlScripts: cfg.checkHtmlScripts })
             if (checkErr) {
+              st.sawActionableError = true
+              st.postErrorExploreCount = 0
+              st.postErrorStallEmitted = false
               notices.push(makeNotice(`[auto-check] ${checkErr}`, 'syntax check failed'))
             }
           }
         }
-      } else if (cfg.unmodifiedBashLoopThreshold > 0) {
+      } else {
         const sig = extractBashSignature(cmdStr)
         const baseExe = sig.split(':', 1)[0]
-        if (sig && !EXPLORATION_ONLY_EXES.has(baseExe)) {
+
+        if (failure.failed) {
+          notices.push(...recordErrorAndBuildNotices(st, exec, failure))
+        } else if (EXPLORATION_ONLY_EXES.has(baseExe)) {
+          const stall = maybePostErrorExploreNotice(st)
+          if (stall) notices.push(stall)
+        }
+
+        if (cfg.unmodifiedBashLoopThreshold > 0 && sig && !EXPLORATION_ONLY_EXES.has(baseExe)) {
           if (sig === st.unmodifiedBashSig) {
             st.unmodifiedBashCount += 1
           } else {
@@ -499,6 +1006,9 @@ export function apply(ctx, rawConfig = {}) {
 
     // Self-healing excerpt on `edit` mismatch failure
     if (result?.isError && exec.name === 'edit' && cfg.enableEditHeal) {
+      st.sawActionableError = true
+      st.postErrorExploreCount = 0
+      st.postErrorStallEmitted = false
       const rawPath = extractFilePath(exec.arguments)
       if (rawPath) {
         const absPath = resolveAgentPath(exec.agent, rawPath)
@@ -510,20 +1020,50 @@ export function apply(ctx, rawConfig = {}) {
           }
         }
       }
-      return downstream
+      const failure = extractResultFailure(exec, result)
+      const notices = recordErrorAndBuildNotices(st, exec, failure)
+      if (notices.length === 0) return downstream
+      return {
+        ...downstream,
+        additionalContexts: [...notices, ...(downstream.additionalContexts ?? [])],
+      }
     }
 
-    if (result?.isError || !EDIT_TOOL_RE.test(exec.name)) return downstream
+    // Non-edit tool errors (e.g. read hitting ENOENT / FileNotFoundError)
+    if (result?.isError) {
+      const failure = extractResultFailure(exec, result)
+      const notices = recordErrorAndBuildNotices(st, exec, failure)
+      if (notices.length === 0) return downstream
+      return {
+        ...downstream,
+        additionalContexts: [...notices, ...(downstream.additionalContexts ?? [])],
+      }
+    }
+
+    // Clean read/search exploration: zero-noise on normal sessions, only warns if stalling after an error
+    if (EXPLORATION_TOOL_RE.test(exec.name)) {
+      const stall = maybePostErrorExploreNotice(st)
+      if (!stall) return downstream
+      return {
+        ...downstream,
+        additionalContexts: [stall, ...(downstream.additionalContexts ?? [])],
+      }
+    }
+
+    if (!EDIT_TOOL_RE.test(exec.name)) return downstream
 
     const rawPath = extractFilePath(exec.arguments)
+    resetUnmodifiedBashLoop(st)
+    resetErrorCycle(st)
     if (!rawPath) return downstream
 
     const absPath = resolveAgentPath(exec.agent, rawPath)
-    resetUnmodifiedBashLoop(st)
-
     const notices = []
     const checkErr = await runQuickCheck(absPath, { checkHtmlScripts: cfg.checkHtmlScripts })
     if (checkErr) {
+      st.sawActionableError = true
+      st.postErrorExploreCount = 0
+      st.postErrorStallEmitted = false
       notices.push(makeNotice(`[auto-check] ${checkErr}`, 'syntax check failed'))
     }
 
