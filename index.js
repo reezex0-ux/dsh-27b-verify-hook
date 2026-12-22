@@ -291,6 +291,8 @@ async function resolveCreateUserMessage() {
 createUserMessageFn = await resolveCreateUserMessage()
 
 function makeNotice(text, summary) {
+  const m = typeof text === 'string' ? text.match(/\[[a-z0-9 -]+\]/i) : null
+  if (m) traceHookNotice(m[0], text.slice(0, 140))
   const input = {
     content: [{ type: 'text', text }],
     source: { kind: 'verify-hook-27b', form: 'notice', summary },

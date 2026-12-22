@@ -78,6 +78,7 @@ export function runHardBenchmark(opts) {
         ['--profile', 'headless', '--patch', opts.patch, '--permission-mode', 'danger-full-access', '--json', task.prompt],
         {
           cwd: taskDir,
+          env: { ...process.env, DSH_HOOK_TRACE: '1' },
           encoding: 'utf8',
           timeout: opts.timeout * 1000,
           maxBuffer: 25 * 1024 * 1024,
@@ -114,7 +115,7 @@ export function runHardBenchmark(opts) {
         outputTokens: stats.outTokens || 0,
         totalTokens: stats.totalTokens || ((stats.inTokens || 0) + (stats.outTokens || 0)),
         cacheRead: stats.cacheTokens || 0,
-        cachePct: (stats.inTokens || 0) > 0 ? Number((((stats.cacheTokens || 0) / stats.inTokens) * 100).toFixed(1)) : 0,
+        cachePct: ((stats.inTokens || 0) + (stats.cacheTokens || 0)) > 0 ? Number((((stats.cacheTokens || 0) / ((stats.inTokens || 0) + (stats.cacheTokens || 0))) * 100).toFixed(1)) : 0,
         repetitionHits: stats.repetitionHits,
         maxTokensHits: stats.maxTokensHits,
         maxBashStreak: stats.maxUnmodifiedBashStreak || 0,
