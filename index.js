@@ -677,6 +677,10 @@ function makeAgentState() {
   return {
     turn: -1,
     envBootstrapped: false,
+    turnStartMs: 0,
+    paceMidEmitted: false,
+    paceLateEmitted: false,
+    failingInlineEditCount: 0,
     emptyRecoveries: 0,
     truncationRecoveries: 0,
     repeatRecoveries: 0,
@@ -717,6 +721,9 @@ export function apply(ctx, rawConfig = {}) {
     enableFailureAdapt: rawConfig.enableFailureAdapt !== false,
     enableHangTimeoutGuard: rawConfig.enableHangTimeoutGuard !== false,
     enableEnvBootstrap: rawConfig.enableEnvBootstrap !== false,
+    enablePaceGuard: rawConfig.enablePaceGuard !== false,
+    paceMidStep: rawConfig.paceMidStep ?? 14,
+    paceLateStep: rawConfig.paceLateStep ?? 22,
     bootstrapMaxEntries: rawConfig.bootstrapMaxEntries ?? MAX_BOOTSTRAP_ENTRIES,
     bootstrapMaxChars: rawConfig.bootstrapMaxChars ?? MAX_BOOTSTRAP_CHARS,
     bootstrapLargeFileBytes: rawConfig.bootstrapLargeFileBytes ?? LARGE_FILE_BYTES,
@@ -743,6 +750,7 @@ export function apply(ctx, rawConfig = {}) {
     st.postErrorStallEmitted = false
     st.missingArtifactHinted = false
     st.missingDepHinted = false
+    st.failingInlineEditCount = 0
   }
 
   function resetTurn(st, turn) {
@@ -865,8 +873,6 @@ export function apply(ctx, rawConfig = {}) {
 
     const decision = await next()
     if (
-      !cfg.enableEnvBootstrap ||
-      st.envBootstrapped ||
       !agent ||
       !decision ||
       decision.kind === 'reject' ||
@@ -877,7 +883,7 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     // Inject ONCE on a brand-new session's first user turn/step (never on resumed turns >= 2)
-    if (turn === 1 && step === 1 && hasUserMsg) {
+    if (cfg.enableEnvBootstrap && !st.envBootstrapped && turn === 1 && step === 1 && hasUserMsg) {
       st.envBootstrapped = true
       const alreadyPresent = decision.messages.some((m) =>
         Array.isArray(m?.content) && m.content.some((b) => typeof b?.text === 'string' && b.text.includes('[env-bootstrap]')),
@@ -893,6 +899,36 @@ export function apply(ctx, rawConfig = {}) {
             ...decision,
             messages: [...decision.messages, makeNotice(snapshot, 'environment bootstrap')],
           }
+        }
+      }
+    }
+    if (cfg.enablePaceGuard && agent && decision && decision.kind !== 'reject' && Array.isArray(decision.messages) && decision.messages.length > 0 && step > 1) {
+      if (!st.turnStartMs) st.turnStartMs = Date.now()
+      const elapsedS = (Date.now() - st.turnStartMs) / 1000
+      const budgetS = Number(process.env.DSH_TURN_BUDGET_S || 0)
+      const hitLate =
+        !st.paceLateEmitted &&
+        ((budgetS > 0 && elapsedS >= budgetS * 0.8) || step >= cfg.paceLateStep)
+      const hitMid =
+        !hitLate &&
+        !st.paceMidEmitted &&
+        ((budgetS > 0 && elapsedS >= budgetS * 0.55) || step >= cfg.paceMidStep)
+
+      if (hitLate) {
+        st.paceLateEmitted = true
+        st.paceMidEmitted = true
+        const msg = '[pace] Budget nearly exhausted (~' + Math.round(elapsedS) + 's, step ' + step + '). Stop exploratory loops, run the core end-to-end check now, and finalize your cleanest working fix.'
+        return {
+          ...decision,
+          messages: [...decision.messages, makeNotice(msg, 'late budget pace guard')],
+        }
+      }
+      if (hitMid) {
+        st.paceMidEmitted = true
+        const msg = '[pace] Elapsed ~' + Math.round(elapsedS) + 's (step ' + step + '). Prioritize running the end-to-end acceptance tests now to surface real remaining failures before doing further edits.'
+        return {
+          ...decision,
+          messages: [...decision.messages, makeNotice(msg, 'mid budget pace guard')],
         }
       }
     }
@@ -968,8 +1004,20 @@ export function apply(ctx, rawConfig = {}) {
         resetUnmodifiedBashLoop(st)
         if (!failure.failed) {
           resetErrorCycle(st)
+          st.failingInlineEditCount = 0
         } else {
           notices.push(...recordErrorAndBuildNotices(st, exec, failure))
+          if (/python3?\b.*(?:write_text|\.replace\(|open\()/s.test(cmdStr)) {
+            st.failingInlineEditCount += 1
+            if (st.failingInlineEditCount === 2) {
+              notices.push(
+                makeNotice(
+                  '[failure-adapt] Repeated inline Python file-patching in bash failed. Read the exact file lines and use targeted edit/write tool calls instead, then verify on one minimal failing case.',
+                  'inline bash edit failure adapt',
+                ),
+              )
+            }
+          }
         }
         if (cfg.checkBashWrites && !result?.isError && bashWritten.length > 0) {
           for (const relPath of bashWritten) {

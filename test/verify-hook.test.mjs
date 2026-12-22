@@ -469,3 +469,32 @@ test('buildEditFailureHint locates already-present replacement text when old_str
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('pace guard stays silent on short runs and fires once at mid and late step thresholds', async () => {
+  const ctx = createMockCtx()
+  apply(ctx, { enableEnvBootstrap: false, enablePaceGuard: true, paceMidStep: 4, paceLateStep: 7 })
+  const agent = { cwd: process.cwd() }
+  const base = { kind: 'allow', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+
+  const d1 = await ctx.emitPreStep({ agent, messages: [{ source: { kind: 'user' } }], turn: 1, step: 1 }, base)
+  const d2 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 2 }, base)
+  assert.equal(d1.messages.length, 1)
+  assert.equal(d2.messages.length, 1)
+
+  const d4 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 4 }, base)
+  assert.equal(d4.messages.length, 2)
+  assert.ok(d4.messages[1].content[0].text.includes('[pace]'))
+
+  // Does not repeat mid notice on step 5
+  const d5 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 5 }, base)
+  assert.equal(d5.messages.length, 1)
+
+  // Fires late notice once at step 7
+  const d7 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 7 }, base)
+  assert.equal(d7.messages.length, 2)
+  assert.ok(d7.messages[1].content[0].text.includes('Budget nearly exhausted'))
+
+  // Does not repeat late notice on step 8
+  const d8 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 8 }, base)
+  assert.equal(d8.messages.length, 1)
+})

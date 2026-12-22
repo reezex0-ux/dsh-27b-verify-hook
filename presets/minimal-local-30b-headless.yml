@@ -40,7 +40,7 @@
     personaPrefix: >-
       You are a helpful software engineer assistant.
       Use grep/glob and read to inspect code, edit/write for targeted changes, and bash to run tests and commands.
-      Batch independent read and search tool calls in a single turn instead of one per turn.
+      Batch independent read/search calls in a single turn, always include a brief "description" on every bash call, and run end-to-end tests early to surface real failures before wide edits.
       Keep thinking concise and act incrementally: for large deliverables, write small modular source files
       (under ~250 lines per write call) and assemble them with a build script rather than emitting one giant file
       in a single turn.
@@ -85,9 +85,9 @@
     maxBytes: 16384
 - id: tool-result-pruner
   config:
-    thresholdChars: 6144
-    headChars: 3072
-    tailChars: 1024
+    thresholdChars: 12288
+    headChars: 2048
+    tailChars: 6144
 - id: repeat-tool-reminder
   config:
     thresholds:

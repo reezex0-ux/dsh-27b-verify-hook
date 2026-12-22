@@ -13,10 +13,14 @@ import { dirname, join } from 'node:path'
 import { analyzeLogText } from '../scripts/analyze-logs.mjs'
 import { HELDOUT_TASKS } from './tasks-heldout.mjs'
 import { TRAIN_TASKS } from './tasks-train.mjs'
+import { HARD2_TRAIN_TASKS } from './tasks-hard2-train.mjs'
+import { HARD2_HELDOUT_TASKS } from './tasks-hard2-heldout.mjs'
 
 export const ALL_TASKS = {
   ...TRAIN_TASKS,
   ...HELDOUT_TASKS,
+  ...HARD2_TRAIN_TASKS,
+  ...HARD2_HELDOUT_TASKS,
 }
 
 function parseArgs(argv) {
@@ -48,6 +52,9 @@ function parseArgs(argv) {
   if (opts.tasks.length === 0) {
     if (opts.split === 'train') opts.tasks = Object.keys(TRAIN_TASKS)
     else if (opts.split === 'heldout') opts.tasks = Object.keys(HELDOUT_TASKS)
+    else if (opts.split === 'train2') opts.tasks = Object.keys(HARD2_TRAIN_TASKS)
+    else if (opts.split === 'heldout2') opts.tasks = Object.keys(HARD2_HELDOUT_TASKS)
+    else if (opts.split === 'all2') opts.tasks = [...Object.keys(HARD2_TRAIN_TASKS), ...Object.keys(HARD2_HELDOUT_TASKS)]
     else if (opts.split === 'all') opts.tasks = Object.keys(ALL_TASKS)
     else opts.tasks = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6']
   }
@@ -78,7 +85,7 @@ export function runHardBenchmark(opts) {
         ['--profile', 'headless', '--patch', opts.patch, '--permission-mode', 'danger-full-access', '--json', task.prompt],
         {
           cwd: taskDir,
-          env: { ...process.env, DSH_HOOK_TRACE: '1' },
+          env: { ...process.env, DSH_HOOK_TRACE: '1', DSH_TURN_BUDGET_S: String(opts.timeout) },
           encoding: 'utf8',
           timeout: opts.timeout * 1000,
           maxBuffer: 25 * 1024 * 1024,

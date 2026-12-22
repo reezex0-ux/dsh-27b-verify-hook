@@ -112,7 +112,9 @@ async function evaluateCandidate({
   skipUnitTests = false,
 }) {
   const paths = ensureStoreDirs(REPO_ROOT)
-  const targetRunsDir = split === 'heldout' ? paths.heldoutRunsDir : paths.runsDir
+  const isTb2Split = split === 'tb2-train' || split === 'tb2-heldout' || split === 'tb2-all'
+  const isHeldoutSplit = split === 'heldout' || split === 'heldout2' || split === 'tb2-heldout'
+  const targetRunsDir = isHeldoutSplit ? paths.heldoutRunsDir : paths.runsDir
 
   // 1. Static anti-overfitting & syntax audit gate
   const audit = auditCandidate(candidateDir, { requirePreset: true })
@@ -153,27 +155,40 @@ async function evaluateCandidate({
     // 4. Probe M8 model metadata
     const modelInfo = await probeModelInfo(runtime.baseURL)
 
-    // 5. Execute benchmark suite
-    const benchArgs = [
-      join(REPO_ROOT, 'bench', 'run-hard.mjs'),
-      '--patch',
-      patchPath,
-      '--label',
-      label,
-      '--timeout',
-      String(timeout),
-      '--dsh',
-      dshBin,
-      '--save-logs',
-      logsDir,
-      '--json-out',
-      jsonOut,
-    ]
-    if (tasks) {
-      benchArgs.push('--tasks', Array.isArray(tasks) ? tasks.join(',') : String(tasks))
-    } else {
-      benchArgs.push('--split', split)
-    }
+    // 5. Execute benchmark suite (native hard/hard2 OR official Terminal-Bench 2.0 Docker)
+    const benchArgs = isTb2Split
+      ? [
+          join(REPO_ROOT, 'bench', 'run-tb2.mjs'),
+          '--candidate',
+          candidateDir,
+          '--label',
+          label,
+          '--timeout',
+          String(timeout),
+          '--base-url',
+          runtime.baseURL,
+          '--save-logs',
+          logsDir,
+          '--json-out',
+          jsonOut,
+          ...(tasks ? ['--tasks', Array.isArray(tasks) ? tasks.join(',') : String(tasks)] : ['--split', split]),
+        ]
+      : [
+          join(REPO_ROOT, 'bench', 'run-hard.mjs'),
+          '--patch',
+          patchPath,
+          '--label',
+          label,
+          '--timeout',
+          String(timeout),
+          '--dsh',
+          dshBin,
+          '--save-logs',
+          logsDir,
+          '--json-out',
+          jsonOut,
+          ...(tasks ? ['--tasks', Array.isArray(tasks) ? tasks.join(',') : String(tasks)] : ['--split', split]),
+        ]
 
     const env = { ...process.env }
     if (!env[runtime.apiKeyEnv]) env[runtime.apiKeyEnv] = 'dummy-local'
@@ -198,7 +213,8 @@ async function evaluateCandidate({
       parentHarnessDir,
       candidateDir,
       label,
-      split,
+      split: isHeldoutSplit ? 'heldout' : 'train',
+      suiteSplit: split,
       proposer,
       modelInfo,
       audit,
@@ -209,7 +225,7 @@ async function evaluateCandidate({
     })
 
     let frontier = null
-    if (split === 'train') {
+    if (!isHeldoutSplit) {
       frontier = refreshFrontierFile(paths.storeRoot)
     }
 

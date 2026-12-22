@@ -64,6 +64,7 @@ export function analyzeLogText(text, label = 'log') {
       postErrorStall: 0,
       envBootstrap: 0,
       hangTimeout: 0,
+      pace: 0,
     },
     finalReason: null,
   }
@@ -91,6 +92,7 @@ export function analyzeLogText(text, label = 'log') {
     if (rawStr.includes('[post-error-stall]')) stats.notices.postErrorStall += 1
     if (rawStr.includes('[env-bootstrap]')) stats.notices.envBootstrap += 1
     if (rawStr.includes('[hang-timeout]')) stats.notices.hangTimeout += 1
+    if (rawStr.includes('[pace]')) stats.notices.pace += 1
 
     const t = d.type
     if (t === 'status' && d.phase === 'step_start') {
