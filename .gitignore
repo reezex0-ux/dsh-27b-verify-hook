@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 *.log
+meta-harness/store/
+meta-harness/heldout/
+*.bak-*

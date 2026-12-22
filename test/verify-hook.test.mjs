@@ -451,3 +451,21 @@ test('hang-timeout guard fires on job_kill and exit code 124 / signal kills', as
   assert.equal(r2.additionalContexts.length, 1)
   assert.match(r2.additionalContexts[0].content[0].text, /\[hang-timeout\]/)
 })
+
+test('buildEditFailureHint locates already-present replacement text when old_string is absent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vh-edit-already-'))
+  try {
+    const file = join(dir, 'sample.py')
+    writeFileSync(file, 'line1\nconst_ok = True\nvalue = 42\n', 'utf8')
+    const hint = buildEditFailureHint(file, {
+      old_string: 'const_old = False',
+      new_string: 'const_ok = True',
+    })
+    assert.ok(hint, 'expected non-null hint when replacement text already exists')
+    assert.ok(hint.includes('[edit-heal]'))
+    assert.ok(hint.includes('already appears in'))
+    assert.ok(hint.includes('line 2'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

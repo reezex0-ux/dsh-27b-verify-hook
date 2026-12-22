@@ -1,8 +1,8 @@
 {
   "name": "dsh-27b-verify-hook",
-  "version": "2.4.0",
+  "version": "3.0.0",
   "type": "module",
-  "description": "Zero-noise Cordis plugin, A/B benchmark suite, and log analyzer for DeepSeek Harness (dsh) tuned for local 27B-32B models.",
+  "description": "Meta-Harness (arXiv:2603.28052) outer-loop optimizer, zero-noise Cordis plugin, train/held-out benchmarks, and raw trace analyzer for DeepSeek Harness (dsh) on local 27B-35B models.",
   "license": "MIT",
   "exports": {
     ".": "./index.js"
@@ -18,7 +18,11 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "bench:hard": "node bench/run-hard.mjs",
+    "mh": "node meta-harness/mh.mjs",
+    "mh:frontier": "node meta-harness/mh.mjs frontier",
+    "mh:audit": "node meta-harness/mh.mjs audit ."
   },
   "keywords": [
     "dsh",

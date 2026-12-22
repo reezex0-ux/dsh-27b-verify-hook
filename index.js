@@ -14,6 +14,13 @@ const CHECK_TIMEOUT_MS = 5000
 const MAX_ERROR_LINES = 12
 const MAX_ERROR_CHARS = 1000
 const MAX_STEP_TEXT_CHARS = 12000
+
+function traceHookNotice(tag, detail = '') {
+  if (process.env.DSH_HOOK_TRACE !== '1') return
+  try {
+    process.stderr.write(JSON.stringify({ type: 'hook_notice', tag, detail: String(detail).slice(0, 180) }) + '\n')
+  } catch {}
+}
 const MAX_BOOTSTRAP_ENTRIES = 40
 const MAX_BOOTSTRAP_CHARS = 1600
 const LARGE_FILE_BYTES = 16 * 1024
@@ -435,8 +442,8 @@ export function detectTextRepetition(text, patterns = DEFAULT_REPETITION_PATTERN
 }
 
 /**
- * When `edit` fails due to a mismatch, locate the closest matching anchor line in the file
- * and return a compact ±12-line numbered excerpt so the model can fix the target in 1 turn.
+ * When `edit` fails due to a mismatch, locate an existing replacement or matching old anchor
+ * and return a compact numbered excerpt so the model can reassess the target in 1 turn.
  */
 export function buildEditFailureHint(absPath, args) {
   if (!absPath || !existsSync(absPath)) return null
@@ -449,11 +456,16 @@ export function buildEditFailureHint(absPath, args) {
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length >= 6)
-    if (anchors.length === 0) return null
-
-    const fileLines = readFileSync(absPath, 'utf8').split(/\r?\n/)
-    let bestIdx = -1
+    const fileText = readFileSync(absPath, 'utf8')
+    const fileLines = fileText.split(/\r?\n/)
+    const rawNew = args?.new_string ?? args?.newText ?? args?.new_str
+    const replacementOffset =
+      typeof rawNew === 'string' && rawNew.trim() && !fileText.includes(rawOld)
+        ? fileText.indexOf(rawNew)
+        : -1
+    let bestIdx = replacementOffset === -1 ? -1 : fileText.slice(0, replacementOffset).split(/\r?\n/).length - 1
     for (const anchor of anchors) {
+      if (bestIdx !== -1) break
       const idx = fileLines.findIndex((fl) => fl.trim() === anchor || fl.includes(anchor))
       if (idx !== -1) {
         bestIdx = idx
@@ -469,6 +481,9 @@ export function buildEditFailureHint(absPath, args) {
       .map((l, i) => `${start + i + 1}: ${l}`)
       .join('\n')
     const capped = excerpt.length > 1400 ? `${excerpt.slice(0, 1400)}…` : excerpt
+    if (replacementOffset !== -1) {
+      return `[edit-heal] Requested replacement text already appears in ${absPath} at line ${bestIdx + 1}, while the exact old text is absent. Verify this is the intended location before retrying; the failed edit was not applied. Actual lines ${start + 1}-${end}:\n${capped}`
+    }
     return `[edit-heal] Edit target did not match ${absPath} exactly. Actual lines ${start + 1}-${end} around closest match:\n${capped}`
   } catch {
     return null

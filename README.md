@@ -1,100 +1,67 @@
-# dsh-27b-verify-hook
+# dsh-27b-verify-hook (v3.0 ??Meta-Harness Edition)
 
-**English** | [한국어](README.ko.md)
+[?쒓뎅??README](./README.ko.md)
 
-A lightweight, zero-dependency Cordis plugin and preset pack for [DeepSeek Harness (`dsh`)](https://www.npmjs.com/package/@deepseek-ai/dsh) tuned empirically for local **27B–32B** coding models over OpenAI-compatible endpoints.
+**Meta-Harness (`arXiv:2603.28052`) outer-loop harness optimizer, zero-noise Cordis plugin, modular Train/Held-out benchmark suite, and raw trace analyzer** for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) tuned for local 27B??5B models (e.g., Muse-Glimmer-1.5-30B 256K, Qwen 27B??5B).
 
-## What it does (and why)
+---
 
-Local 27B–32B models have specific failure modes during long autonomous agent runs that differ from frontier models. This plugin adds strictly **zero-noise safety nets**—it stays silent on happy paths and only injects short notices when a concrete failure pattern occurs:
+## What's Inside (v3.0.0)
 
-1. **Zero-noise post-edit syntax check (`tools/post-execute`)**
-   - Automatically checks `.json`, `.py` (`py_compile` + optional `ruff`), `.js`/`.mjs`/`.cjs` (`node --check`), `.sh`/`.bash` (`bash -n`), `.yml`/`.yaml`, and **`.html`/`.htm` inline `<script>` blocks** right after edits.
-   - Also extracts target files written via shell redirection (`cat > path`, `tee path`), since 27B models frequently write files via `bash` instead of `write`.
-2. **`edit` failure self-healing excerpt (`tools/post-execute`)**
-   - Silent on passing edits. When `edit` fails due to a whitespace/anchor mismatch, injects a compact numbered excerpt around the closest matching line (`[edit-heal]`) so the model fixes it in one turn instead of re-reading or looping.
-3. **Unmodified similar-bash loop hint (`tools/post-execute`)**
-   - `dsh`'s built-in `repeat-tool-reminder` only catches identical tool arguments. When a local model tweaks a single flag (e.g., `--virtual-time-budget=20000` → `30000`) and runs the same execution/check command 5+ times in a row without editing any file, this emits one concise `[loop-hint]` to break the spin. Read-only exploration commands (`grep`, `rg`, `ls`, `cat`, `sed`, `head`, `tail`, `find`) are excluded.
-4. **Stop-boundary safety-net recoveries (`agent/turn-stopping`)**
-   - **Gate 1 (`max-tokens` recovery, max 3/turn):** differentiates a *thinking blowout* (`thinking` hit `max_tokens` before any tool call) from a *truncated large write*, steering the model toward small modular files (`<250` lines each).
-   - **Gate 2 (`thinking-only` / empty-response recovery, max 2/turn):** recovers when a step terminates after thinking without emitting text or a tool call.
-   - **Gate 3 (gateway-agnostic repetition recovery with consecutive escalation):** catches both local gateway cutoffs (`the model kept repeating itself`) and raw repeated lines / inline token loops directly in the assistant stream. Steers a clean rewrite on the 1st hit, escalates to a strategy switch on the 2nd consecutive hit, and allows a clean stop on the 3rd consecutive hit to avoid burning tokens in a poisoned-history attractor.
+### 1. Zero-Noise Cordis Runtime Plugin (`index.js`)
+Fires **only** on real failure/stall/truncation signals so clean turns preserve KV cache and avoid distracting local models:
+- **Turn-1 `[env-bootstrap]`**: Compact depth-2 workspace map + available tool probe (injected once on turn 1 step 1).
+- **Syntax `[auto-check]`**: Fast check after file edits/writes (`py_compile`, `ruff`, `node --check`, `bash -n`, JSON, YAML, inline HTML `<script>`).
+- **Smart `[edit-heal]`**: On failed `edit`, detects whether `new_string` is already present in the file (discovered automatically by Meta-Harness!) or locates the closest `old_string` anchor with a compact numbered excerpt.
+- **Loop & Stall Recovery**: `[loop-hint]` (unmodified repeated bash commands), `[missing-artifact]` / `[missing-dep]`, `[failure-adapt]`, `[post-error-stall]`, `[hang-timeout]`, and 3 stop-recovery gates (`repetition`, `max_tokens`, `thinking-only`).
+- **Opt-in Hook Telemetry**: Set `DSH_HOOK_TRACE=1` during benchmarking to record every hook firing as structured JSONL on `stderr` (completely silent in production).
 
-## Ablation & A/B benchmark results
+### 2. Meta-Harness Outer-Loop Optimizer (`meta-harness/`)
+Implements the core design principles of **Meta-Harness: End-to-End Optimization of Model Harnesses** ([arXiv:2603.28052](https://arxiv.org/abs/2603.28052)):
+- **Uncompressed Filesystem Experience Store (`meta-harness/store/runs/<run-id>/`)**: Stores each candidate's full `harness/{index.js, preset.yml, patch.diff}`, `hypothesis.md`, `scores.json`, and full raw execution traces (`traces/*.ndjson`, `.stderr`, `.verify.json`).
+- **Experience Query CLI (`meta-harness/mh.mjs`)**: `init`, `eval`, `frontier` (multi-objective Pareto across `passRate ??, `elapsedS ??, `totalTokens ??, `steps ??), `list`, `diff <runA> <runB>`, `failures <runId>`, `trace <runId> <taskId>`, `audit <dir>`, `evolve`, and `promote`.
+- **Physically Isolated Proposer Sandbox + `PROPOSER_SKILL.md`**: Runs coding-agent proposers (`codex`, `claude`, or `dsh`) in a sandbox containing ONLY `harness/`, `test/`, `tools/mh.mjs`, and `store/` (`train` runs only) ??`bench/` and `heldout/` are physically absent.
+- **Anti-Overfitting Leakage Auditor (`meta-harness/lib/audit.mjs`)**: Blocks syntax errors, missing Cordis exports, secrets, and any hardcoded benchmark task/symbol identifiers.
 
-Tested on `Inkling-2-Mini Q4_K_XL` (128K context) across the bundled 4-task suite (`bench/run-ab.mjs`, 17 hidden assertions):
+### 3. Modular Hard Benchmark Suite (`bench/`)
+- **Train Split (`bench/tasks-train.mjs`, 6 tasks / 30 assertions)**: `H1` multi-file Python refactor, `H2` asyncio concurrency race, `H3` mini SQL query engine, `H4` corrupted NDJSON log pipeline, `H7` Node.js ESM event router bugs, `H8` transactional SQLite ledger migration.
+- **Held-out Split (`bench/tasks-heldout.mjs`, 4 tasks / 20 assertions)**: `H5` framed protocol state machine, `H6` DAG scheduler, `H9` Node.js ESM AsyncLRUCache + single-flight stampede protection, `H10` Decimal financial CSV reconciler CLI.
+- **Fast A/B Smoke Suite (`bench/run-ab.mjs`)**: `S1..S6` quick verification.
 
-| Variant | Score | Total Time | Steps | Notes |
-|---|---:|---:|---:|---|
-| `A_no_hook` (bare `minimal-27b`) | 17/17 | 77.6s | 22 | No plugin safety nets |
-| `B_v2_base` (`v2.0` + `[auto-verify hint]`) | 17/17 | 72.1s | 23 | Project verify hint added 1 step & 5.7s overhead |
-| **`C_v21_lean` (`v2.1` pruned + `edit-heal`)** | **17/17** | **66.4s** | **22** | **Fastest (-14% vs bare, -8% vs v2.0); pruned ~80 lines of dead/hint code** |
+---
 
-## What is intentionally excluded (verified regressions & ablations)
+## Live Pilot Benchmark (M8 Muse-Glimmer-1.5-30B 쨌 Citri Vulkan 쨌 256K)
 
-Based on 7-way coding benchmarks (`T5`–`T7`, 25 hidden tests), long-horizon Free-mode runs, and ablation testing on `Inkling-2-Mini Q4_K_XL`:
+Running `mh evolve --iterations 2 --proposer codex` over `v2.4.0` raw traces automatically diagnosed a 4-step wasted recovery loop in `H3` (`buildEditFailureHint` returning `null` when `new_string` was already written and `old_string` was absent) and produced `run-001-iter1-codex` (passing `20/20` unit tests + `audit PASS`):
 
-- **No `[auto-verify hint]` (`detectProjectVerifyCommands`):** ablated in `v2.1.0`—27B already ran `unittest`/`pytest`/`node` autonomously, and removing ~70 lines of hint injection improved speed (`72.1s → 66.4s`) at identical `17/17` accuracy.
-- **No `verify-on-stop` gate:** forcing an extra stop-boundary verification turn dropped 27B coding benchmark accuracy from **22/25 (88%) → 13/25 (52%)** due to duplicate runs and thinking timeouts.
-- **No `reasoningEffort: high` default:** forcing `high` effort on open-ended tasks caused 65K-token thinking blowouts with zero bytes written to disk.
-- **No `hashline` MCP override:** native `tool-fs` (`read`, `readImage`, `write`, `edit`) + `tool-fs-search` outperformed `hashline` on both speed and pass rate for 27B.
+| Split | Candidate | Pass | Time | Steps | Calls | Tokens |
+|---|---|---:|---:|---:|---:|---:|
+| **Train** (`H1..H4,H7..H8`) | `run-000-v24-baseline` | 30/30 (100%) | 292.2s | 48 | 71 | 335,544 |
+| **Train** (`H1..H4,H7..H8`) | `run-001-iter1-codex` | **30/30 (100%)** | **249.9s (-14.5%)** | **39 (-18.8%)** | **57 (-19.7%)** | **254,282 (-24.2%)** |
+| **Held-out** (`H5..H6,H9..H10`) | `run-000-v24-baseline` | 20/20 (100%) | 176.5s | 29 | 33 | ??|
+| **Held-out** (`H5..H6,H9..H10`) | `run-001-iter1-codex` | **20/20 (100%)** | 188.3s | 31 | 35 | ??|
+| **Combined (10 tasks)** | `v2.4.0` -> `v3.0.0` | **50/50 -> 50/50** | **468.7s -> 438.2s (-6.5%)** | **77 -> 70 (-9.1%)** | **104 -> 92 (-11.5%)** | ??|
 
-## Maintenance routine & tools
+---
 
-See [`MAINTENANCE.md`](MAINTENANCE.md) for the repeatable 4-step routine (*Log Analysis → Targeted Research → A/B & Ablation → Prune & Release*):
-
-- `node scripts/analyze-logs.mjs <log-or-session-dir>` — inspect step counts, tool errors, KV cache hit %, repetition/max-token hits, and bash streaks
-- `node bench/run-ab.mjs --patch <patch.yml> --label <name>` — run the 4-task A/B + ablation benchmark (~1–2 min per variant)
-
-## Install into `dsh`
+## Quick Start
 
 ```bash
-git clone https://github.com/reezex0-ux/dsh-27b-verify-hook.git ~/.dsh/plugins/dsh-27b-verify-hook
-```
-
-Link into your `dsh` profile (`web` and/or `headless`):
-
-```bash
-mkdir -p ~/.dsh/profiles/headless/node_modules/@local
-ln -sfn ../../../../plugins/dsh-27b-verify-hook ~/.dsh/profiles/headless/node_modules/@local/dsh-27b-verify-hook
-```
-
-Add the plugin entry to your profile patch (see [`presets/minimal-27b-headless.yml`](presets/minimal-27b-headless.yml) and [`presets/minimal-27b-web.yml`](presets/minimal-27b-web.yml)):
-
-```yaml
-- insert:
-    - id: verify-hook-27b
-      name: '@local/dsh-27b-verify-hook'
-```
-
-## Configuration options
-
-All options are optional:
-
-```yaml
-- id: verify-hook-27b
-  name: '@local/dsh-27b-verify-hook'
-  config:
-    maxTruncationRecoveries: 3
-    maxEmptyRecoveries: 2
-    maxRepeatRecoveries: 3
-    maxConsecutiveRepeats: 2
-    unmodifiedBashLoopThreshold: 5
-    checkBashWrites: true
-    checkHtmlScripts: true
-    repetitionPatterns:
-      - 'the model kept repeating itself'
-      - 'stopped:\s*repetition'
-```
-
-## Development & tests
-
-Requires Node.js 20+ (tested on Node 24) with zero npm dependencies:
-
-```bash
+# Run unit tests (21 tests: Cordis plugin + Meta-Harness core)
 npm test
+
+# Static anti-overfitting & contract audit
+npm run mh:audit
+
+# Initialize experience store & evaluate baseline
+node meta-harness/mh.mjs init
+node meta-harness/mh.mjs eval --split train --label baseline
+
+# Evolve harness automatically with raw filesystem trace feedback
+node meta-harness/mh.mjs evolve --iterations 2 --proposer codex
+
+# Verify generalization on blind held-out split and apply if clean
+node meta-harness/mh.mjs promote <best-run-id> --baseline <baseline-run-id> --apply
 ```
 
-## License
-
-MIT — see [`LICENSE`](LICENSE).
+See [MAINTENANCE.md](./MAINTENANCE.md) for the full operational routine and presets under `presets/`.

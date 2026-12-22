@@ -22,13 +22,13 @@ function collectFiles(inputs) {
       continue
     }
     if (st.isFile()) {
-      if (raw.endsWith('.log') || raw.endsWith('.jsonl')) out.push(raw)
+      if (raw.endsWith('.log') || raw.endsWith('.jsonl') || entry.name.endsWith('.ndjson')) out.push(raw)
     } else if (st.isDirectory()) {
       for (const entry of readdirSync(raw, { withFileTypes: true })) {
         const full = join(raw, entry.name)
         if (entry.isDirectory()) {
           out.push(...collectFiles([full]))
-        } else if (entry.name.endsWith('.log') || entry.name.endsWith('.jsonl')) {
+        } else if (entry.name.endsWith('.log') || entry.name.endsWith('.jsonl') || entry.name.endsWith('.ndjson')) {
           out.push(full)
         }
       }

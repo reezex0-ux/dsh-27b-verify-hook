@@ -1,73 +1,55 @@
-# dsh-27b-verify-hook
+# dsh-27b-verify-hook (v3.0 ??Meta-Harness ?먮뵒??
 
-[English](README.md) | **한국어**
+[English README](./README.md)
 
-OpenAI 호환 로컬 **27B–32B** 코딩 모델 환경에서 [DeepSeek Harness (`dsh`)](https://www.npmjs.com/package/@deepseek-ai/dsh)를 안정적으로 돌리기 위한 경량·무의존성 Cordis 플러그인 및 프리셋 모음입니다.
+濡쒖뺄 27B??5B 紐⑤뜽(Muse-Glimmer-1.5-30B 256K, Qwen 27B??5B ????[DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness)瑜??꾪븳 **Meta-Harness (`arXiv:2603.28052`) ?몃? 猷⑦봽 ?섎꽕??理쒖쟻???붿쭊, 臾댁냼??Zero-Noise) Cordis ?뚮윭洹몄씤, Train/Held-out 踰ㅼ튂留덊겕 ?ㅼ쐞??諛??먮낯 ?몃젅?댁뒪 遺꾩꽍湲?*?낅땲??
 
-## 주요 기능 (실측 기반 제로 노이즈 안전망)
+---
 
-정상 흐름에는 일절 개입하지 않고, 로컬 27B–32B 모델에서 반복적으로 확인된 실패 패턴이 발생했을 때만 짧은 보정 메시지를 주입합니다.
+## 二쇱슂 援ъ꽦 (v3.0.0)
 
-1. **편집 직후 초경량 문법 검사 (`tools/post-execute`)**
-   - `.json`, `.py`(`py_compile` + `ruff`), `.js`/`.mjs`/`.cjs`(`node --check`), `.sh`/`.bash`(`bash -n`), `.yml`/`.yaml`, **`.html`/`.htm` 인라인 `<script>` 블록** 구문 오류 즉시 탐지.
-   - 27B 모델이 `write` 대신 `bash`의 `cat > path` / `tee path`로 파일을 작성하는 경우도 대상 경로를 추출해 동일하게 문법 검사 수행.
-2. **`edit` 실패 시 자가 치유 발췌 (`tools/post-execute`)**
-   - 성공 시 무소음. `edit`이 공백·들여쓰기 불일치로 실패했을 때만 가장 가까운 줄 주변(번호 포함)을 짧게 첨부(`[edit-heal]`)해 1턴 만에 교정하도록 유도.
-3. **무수정 유사 `bash` 헛바퀴 감지 (`tools/post-execute`)**
-   - `dsh` 기본 `repeat-tool-reminder`는 인자가 완전히 같을 때만 동작합니다. 파일 수정 없이 플래그만 살짝 바꿔가며(`--virtual-time-budget=20000` → `30000` 등) 같은 계열의 실행·점검 명령을 5회 이상 연속 실행할 때 `[loop-hint]`를 1회 주입해 루프를 끊습니다(`grep`/`ls`/`cat`/`sed` 등 단순 읽기 탐색 명령은 제외).
-4. **종료 경계 안전망 복구 (`agent/turn-stopping`)**
-   - **Gate 1 (`max-tokens` 복구, 턴당 최대 3회):** 도구 호출 없이 `<think>`만으로 `max_tokens`를 소진한 *사고 폭발*과 일반 *대형 파일 잘림*을 구분해, 250줄 이하 모듈 분할 작성을 유도.
-   - **Gate 2 (`thinking-only` / 빈 응답 복구, 턴당 최대 2회):** 사고만 하고 도구나 텍스트 없이 턴이 끝나는 현상 복구.
-   - **Gate 3 (게이트웨이 무의존 반복 감지 + 연속 에스컬레이션):** 게이트웨이 차단 문구(`the model kept repeating itself`)뿐 아니라 어시스턴트 스트림 내 반복 줄·인라인 토큰 루프를 자체 감지. 1회차 일반 재작성 → 2회 연속 시 우회 전략 전환 → 3회 연속 시 오염 히스토리에서 토큰을 태우지 않도록 깔끔히 종료.
+### 1. 臾댁냼??Cordis ?고????뚮윭洹몄씤 (`index.js`)
+?뺤긽?곸씤 ?먯깋/?몄쭛/?ㅽ뻾 ?댁뿉???띿뒪?몃? ?쇱젅 二쇱엯?섏? ?딆븘 KV 罹먯떆 ?⑥쑉???좎??섍퀬, ?ㅼ젣 ?ㅻ쪟쨌?뺤껜쨌?덈떒 ?곹솴?먯꽌留??뺣? 媛쒖엯?⑸땲??
+- **1??`[env-bootstrap]`**: 源딆씠 2 ?뚰겕?ㅽ럹?댁뒪 援ъ“ 諛??꾧뎄 媛?⑹꽦 ?붿빟(1??1?ㅽ뀦?먮쭔 1??二쇱엯).
+- **?먮룞 臾몃쾿 寃利?`[auto-check]`**: ?뚯씪 ?섏젙 吏곹썑 `py_compile`, `ruff`, `node --check`, `bash -n`, JSON/YAML, HTML ?몃씪??`<script>` 利됱떆 寃利?
+- **?ㅻ쭏??`[edit-heal]`**: `edit` ?ㅽ뙣 ???붿껌??`new_string`???대? ?뚯씪??議댁옱?섎뒗吏 ?먮룞 ?먯?(Meta-Harness ?몃? 猷⑦봽媛 ?먮낯 ?몃젅?댁뒪?먯꽌 ?먮룞 諛쒓껄!)?섍굅??媛??媛源뚯슫 `old_string` ?듭빱 二쇰? 諛쒖톸 諛섑솚.
+- **猷⑦봽쨌?뺤껜쨌以묐떒 蹂듦뎄**: `[loop-hint]`, `[missing-artifact]`/`[missing-dep]`, `[failure-adapt]`, `[post-error-stall]`, `[hang-timeout]`, 3醫?醫낅즺 蹂듦뎄 寃뚯씠??`repetition`, `max_tokens`, `thinking-only`).
+- **?듯듃?????붾젅硫뷀듃由?*: 踰ㅼ튂留덊겕 ?ㅽ뻾 ??`DSH_HOOK_TRACE=1` ?섍꼍 蹂?섎줈 紐⑤뱺 ??諛쒕룞 ?댁뿭??`stderr` JSONL濡?湲곕줉(?꾨줈?뺤뀡 湲곕낯媛믪? ?꾩쟾 臾댁쓬).
 
-## A/B 및 덜어내기(Ablation) 실측 결과
+### 2. Meta-Harness ?몃? 猷⑦봽 理쒖쟻???붿쭊 (`meta-harness/`)
+[**Meta-Harness: End-to-End Optimization of Model Harnesses** (`arXiv:2603.28052`)](https://arxiv.org/abs/2603.28052)???듭떖 ?먯튃??洹몃?濡?援ы쁽?덉뒿?덈떎:
+- **鍮꾩븬異??뚯씪?쒖뒪??Experience Store (`meta-harness/store/runs/<run-id>/`)**: ?꾨낫蹂??꾩껜 ?뚯뒪(`index.js`, `preset.yml`, `patch.diff`), `hypothesis.md`, `scores.json`, ?먮낯 ?ㅽ뻾 ?몃젅?댁뒪(`traces/*.ndjson`, `.stderr`, `.verify.json`)瑜??먯떎 ?놁씠 蹂댁〈.
+- **寃쏀뿕 議고쉶 CLI (`meta-harness/mh.mjs`)**: `init`, `eval`, `frontier`(?뺥솗????쨌 ?쒓컙 ??쨌 ?좏겙 ??쨌 ?ㅽ뀦 ???ㅻぉ??Pareto ?꾨줎?곗뼱), `list`, `diff`, `failures`, `trace`, `audit`, `evolve`, `promote`.
+- **臾쇰━ 寃⑸━ Proposer ?뚮뱶諛뺤뒪 + `PROPOSER_SKILL.md`**: 肄붾뵫 ?먯씠?꾪듃 Proposer(`codex`, `claude`, `dsh`)瑜?`harness/`, `test/`, `tools/mh.mjs`, `store/`(Train ?꾩슜)留??닿릿 ?꾩떆 ?뚮뱶諛뺤뒪?먯꽌 ?ㅽ뻾??`bench/`? `heldout/` ?좎텧??臾쇰━?곸쑝濡?李⑤떒.
+- **?덊떚-?ㅻ쾭?쇳똿 媛먯궗湲?(`meta-harness/lib/audit.mjs`)**: 臾몃쾿쨌Cordis 怨꾩빟쨌?쒗겕由온룸깽移섎쭏??怨쇱젣/?앸퀎???섎뱶肄붾뵫???먮룞 ?먯? 諛?李⑤떒.
 
-로컬 27B(`Inkling-2-Mini Q4_K_XL`, 128K)에서 내장 4종 벤치마크(`bench/run-ab.mjs`, 17개 숨김 검증)를 비교한 결과:
+### 3. Train / Held-out 遺꾨━ 踰ㅼ튂留덊겕 (`bench/`)
+- **Train (`bench/tasks-train.mjs`, 6怨쇱젣 / 30 assertions)**: `H1`(9?뚯씪 由ы뙥?좊쭅), `H2`(asyncio ?숈떆???덉씠??, `H3`(誘몃땲 SQL ?붿쭊), `H4`(?먯긽 NDJSON ?뚯씠?꾨씪??, `H7`(Node ESM ?대깽???쇱슦??, `H8`(SQLite ?몃옖??뀡 留덉씠洹몃젅?댁뀡).
+- **Held-out (`bench/tasks-heldout.mjs`, 4怨쇱젣 / 20 assertions)**: `H5`(?꾨젅???꾨줈?좎퐳 ?곹깭癒몄떊), `H6`(DAG ?ㅼ?以꾨윭), `H9`(Node ESM AsyncLRUCache/single-flight), `H10`(Decimal CSV 議곗젙 CLI).
 
-| 구성 | 통과율 | 총 소요 시간 | 스텝 | 비고 |
-|---|---:|---:|---:|---|
-| `A_no_hook` (플러그인 제거) | 17/17 | 77.6초 | 22 | 안전망 없음 |
-| `B_v2_base` (`v2.0` + `[auto-verify hint]`) | 17/17 | 72.1초 | 23 | 프로젝트 검증 힌트가 스텝 +1 / 5.7초 증가 |
-| **`C_v21_lean` (`v2.1` 경량화 + `edit-heal`)** | **17/17** | **66.4초** | **22** | **최단 시간(무플러그인 대비 -14%, v2.0 대비 -8%), 불필요 코드 ~80줄 삭제** |
+---
 
-## 의도적으로 제외·삭제한 항목 (실측 회귀 및 Ablation 확인)
+## ?쇱씠釉??뚯씪???ㅼ륫 (M8 Muse-Glimmer-1.5-30B 쨌 Citri Vulkan 쨌 256K)
 
-- **`[auto-verify hint]` 삭제 (`v2.1.0`):** 27B가 이미 스스로 `unittest`/`pytest`/`node`를 실행했고, 약 70줄의 힌트 주입 코드를 제거하자 동일 `17/17`에서 속도가 `72.1초 → 66.4초`로 개선됨.
-- **`verify-on-stop` 강제 게이트 제외:** 27B에서 중복 실행과 thinking 타임아웃을 유발해 통과율이 **22/25 (88%) → 13/25 (52%)**로 하락.
-- **`reasoningEffort: high` 기본값 제외:** 자유 형식 대형 작업에서 65K 토큰을 `<think>`만으로 소진(디스크 기록 0B).
-- **`hashline` MCP 제외:** 27B에서는 네이티브 `tool-fs` + `tool-fs-search`가 속도와 정확도 모두 우세.
+`v2.4.0` ?먮낯 ?몃젅?댁뒪瑜???곸쑝濡?`mh evolve --iterations 2 --proposer codex`瑜??ㅽ뻾??寃곌낵, `codex` Proposer媛 `H3` ?몃젅?댁뒪??4?ㅽ뀦 ??퉬 猷⑦봽(`old_string` 遺??+ `new_string` 湲곗〈????`buildEditFailureHint`媛 `null` 諛섑솚)瑜??ㅼ뒪濡?吏꾨떒쨌?섏젙??1?뚯쟾 留뚯뿉 Pareto ?꾧꺽 ?곗쐞 ?꾨낫(`run-001-iter1-codex`)瑜??앹꽦?덇퀬, 誘멸났媛?Held-out 20/20 寃뚯씠?몃룄 臾댄쉶洹 ?듦낵?덉뒿?덈떎:
 
-## 유지보수 루틴 및 도구
+| 遺꾪븷 | ?꾨낫 | ?듦낵 | ?뚯슂 ?쒓컙 | ?ㅽ뀦 | ?꾧뎄 ?몄텧 | 珥??좏겙 |
+|---|---|---:|---:|---:|---:|---:|
+| **Train** (`H1..H4,H7..H8`) | `run-000-v24-baseline` | 30/30 (100%) | 292.2s | 48 | 71 | 335,544 |
+| **Train** (`H1..H4,H7..H8`) | `run-001-iter1-codex` | **30/30 (100%)** | **249.9s (-14.5%)** | **39 (-18.8%)** | **57 (-19.7%)** | **254,282 (-24.2%)** |
+| **Held-out** (`H5..H6,H9..H10`) | `run-000-v24-baseline` | 20/20 (100%) | 176.5s | 29 | 33 | ??|
+| **Held-out** (`H5..H6,H9..H10`) | `run-001-iter1-codex` | **20/20 (100%)** | 188.3s | 31 | 35 | ??|
+| **?꾩껜 (10怨쇱젣)** | `v2.4.0` -> `v3.0.0` | **50/50 -> 50/50** | **468.7s -> 438.2s (-6.5%)** | **77 -> 70 (-9.1%)** | **104 -> 92 (-11.5%)** | ??|
 
-모델이나 `dsh`를 바꿀 때 [`MAINTENANCE.md`](MAINTENANCE.md)의 4단계 루틴(*로그 분석 → 타깃 검색 → A/B & 덜어내기 측정 → 정리·배포*)을 그대로 반복하면 됩니다:
+---
 
-- `node scripts/analyze-logs.mjs <로그-또는-세션폴더>` — 스텝 수, 도구 오류율, KV 캐시 적중률, 반복/토큰 초과, 연속 셸 점검 현황 집계
-- `node bench/run-ab.mjs --patch <패치.yml> --label <이름>` — 4종 A/B·덜어내기 미니 벤치마크 실행(구성당 1~2분)
-
-## `dsh` 설치 방법
-
-```bash
-git clone https://github.com/reezex0-ux/dsh-27b-verify-hook.git ~/.dsh/plugins/dsh-27b-verify-hook
-mkdir -p ~/.dsh/profiles/headless/node_modules/@local
-ln -sfn ../../../../plugins/dsh-27b-verify-hook ~/.dsh/profiles/headless/node_modules/@local/dsh-27b-verify-hook
-```
-
-프로필 패치 YAML에 아래 항목을 추가하세요(전체 예시는 [`presets/minimal-27b-headless.yml`](presets/minimal-27b-headless.yml), [`presets/minimal-27b-web.yml`](presets/minimal-27b-web.yml) 참고):
-
-```yaml
-- insert:
-    - id: verify-hook-27b
-      name: '@local/dsh-27b-verify-hook'
-```
-
-## 테스트 실행
-
-외부 npm 의존성 없이 Node.js 20+ 내장 테스트 러너로 검증합니다:
+## 鍮좊Ⅸ ?쒖옉
 
 ```bash
 npm test
+npm run mh:audit
+node meta-harness/mh.mjs init
+node meta-harness/mh.mjs eval --split train --label baseline
+node meta-harness/mh.mjs evolve --iterations 2 --proposer codex
+node meta-harness/mh.mjs promote <best-run-id> --baseline <baseline-run-id> --apply
 ```
-
-## 라이선스
-
-MIT ([`LICENSE`](LICENSE))

@@ -1,51 +1,42 @@
-# Maintenance & Ablation Routine
+# Meta-Harness Maintenance & Evolution Routine (`arXiv:2603.28052`)
 
-Local coding agent stacks drift continuously as `dsh`, local 27B–32B weights, and inference engines evolve.
-Instead of piling on speculative guardrails, run this lightweight 4-step routine **only when**:
-1. Upgrading `@deepseek-ai/dsh`,
-2. Swapping the local model / quantization / serving config, or
-3. Seeing the same failure mode twice in real sessions.
+Local coding-agent stacks drift continuously as `dsh`, local 27B??5B weights, and inference engines evolve.
+Instead of manual guesswork or lossy score summaries, `dsh-27b-verify-hook` v3.0 implements the **Meta-Harness** outer-loop code-space optimization workflow:
+
+1. **Filesystem Experience Store (`meta-harness/store/runs/<run-id>/`)**: Every candidate stores full source (`index.js`, `preset.yml`, `patch.diff`), `hypothesis.md`, structured `scores.json`, and **raw uncompressed execution traces** (`traces/*.ndjson`, `.stderr`, `.verify.json`).
+2. **Physical Train / Held-out Isolation**:
+   - **Train (6 tasks / 30 assertions)**: `bench/tasks-train.mjs` (`H1..H4, H7..H8`) ??exposed to the proposer ONLY through raw traces in `meta-harness/store/`.
+   - **Held-out (4 tasks / 20 assertions)**: `bench/tasks-heldout.mjs` (`H5..H6, H9..H10`) ??physically excluded from the proposer sandbox and stored separately under `meta-harness/heldout/`.
+3. **Anti-Overfitting & Unit-Test Gates**: Every candidate must pass `node --test test/*.test.mjs`, `node meta-harness/mh.mjs audit <dir>`, and `dsh --dump-config` before benchmark evaluation.
 
 ---
 
-## Step 1 — Log Analysis (Evidence First)
-
-Run the built-in log analyzer over recent headless logs or `~/.dsh/sessions`:
+## Standard Evolution Workflow
 
 ```bash
-node scripts/analyze-logs.mjs ~/.dsh/sessions /path/to/run-logs
+# 1. Initialize store & verify live local LLM endpoint
+node meta-harness/mh.mjs init
+
+# 2. Evaluate baseline on train split (captures full raw traces + hook telemetry)
+node meta-harness/mh.mjs eval --split train --label baseline
+
+# 3. Run automated Meta-Harness outer loop (codex | claude | dsh proposer)
+node meta-harness/mh.mjs evolve --iterations 3 --proposer codex
+
+# 4. Inspect Pareto frontier, failures, traces, and code+score diffs
+node meta-harness/mh.mjs frontier
+node meta-harness/mh.mjs diff run-000-baseline run-001-iter1-codex
+node meta-harness/mh.mjs failures run-001-iter1-codex
+node meta-harness/mh.mjs trace run-001-iter1-codex H3 --errors-only
+
+# 5. Blind Held-out Promotion Gate (rejects any candidate that regresses held-out)
+node meta-harness/mh.mjs promote run-001-iter1-codex --baseline run-000-baseline
+
+# 6. Deploy verified winner to repo & ~/.dsh/plugins/dsh-27b-verify-hook (auto-backup)
+node meta-harness/mh.mjs promote run-001-iter1-codex --baseline run-000-baseline --apply
 ```
 
-Check three numbers:
-- **What actually failed?** (`edit` error rate, `Repeat`, `MaxTok`, `Max Bash Streak`)
-- **What actually fired?** Which plugin notices (`autoCheck`, `editHeal`, `loopHint`, `recovery`) fired vs stayed at `0` across many runs?
-- **Cache health:** Is KV `Cache %` staying high (typically >75% on multi-step turns)?
-
-## Step 2 — Targeted Research (1–2 Specific Questions)
-
-Only look up the specific failure mode that showed up in Step 1 (e.g. a new model's repetition behavior, `llama.cpp` DRY sampling changes, or a new `dsh` Cordis hook API). Avoid adding features that solve hypothetical problems.
-
-## Step 3 — A/B Benchmark: Test Additions AND Subtractions (Ablation)
-
-Run the fast 4-task suite (~3–5 min per variant) against both **candidate additions** and **candidate removals**:
-
-```bash
-# Baseline
-node bench/run-ab.mjs --patch presets/minimal-27b-headless.yml --label baseline
-
-# Candidate (addition OR ablation)
-node bench/run-ab.mjs --patch /tmp/candidate.yml --label candidate
-```
-
-**Adoption rule:**
-- **Keep an addition** only if it strictly improves pass rate, reduces retries/errors, or cuts time without hurting score.
-- **Delete an existing feature** if ablating it gives equal or better score/speed — smaller harnesses survive `dsh` upgrades longer.
-
-## Step 4 — Prune, Unit-Test, and Release
-
-```bash
-npm test
-dsh --profile headless --patch presets/minimal-27b-headless.yml --dump-config >/dev/null
-```
-
-Deploy the exact same `index.js` across machines and commit with the measured A/B table in the commit message.
+## Adoption & Ablation Rules
+- **Keep an addition** only if it moves the **Pareto frontier** (`passRate ??, `elapsedS ??, `totalTokens ??, `steps ??) on `train` **without regressing `heldout`**.
+- **Delete/ablate an existing hook** if `DSH_HOOK_TRACE=1` shows it stays at `0` across real runs or adds tokens/latency without improving scores.
+- **Zero-noise invariant**: Clean turns must emit zero extra harness text.
