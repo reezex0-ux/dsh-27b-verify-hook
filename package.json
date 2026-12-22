@@ -1,6 +1,6 @@
 {
   "name": "dsh-27b-verify-hook",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "type": "module",
   "description": "Meta-Harness (arXiv:2603.28052) outer-loop optimizer, zero-noise Cordis plugin, train/held-out benchmarks, and raw trace analyzer for DeepSeek Harness (dsh) on local 27B-35B models.",
   "license": "MIT",

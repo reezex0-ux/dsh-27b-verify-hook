@@ -12,6 +12,7 @@ import {
   extractBashSignature,
   extractBashWritePaths,
   extractResultFailure,
+  isUndetachedBackgroundLaunch,
   runQuickCheck,
 } from '../index.js'
 
@@ -578,4 +579,47 @@ test('Gate 4 pre-stop-verify skips when wall-clock budget is nearly exhausted', 
     if (prev === undefined) delete process.env.DSH_TURN_BUDGET_S
     else process.env.DSH_TURN_BUDGET_S = prev
   }
+})
+
+test('daemon-detach guard fires once for plain nohup/& background launch and stays silent for setsid or sync commands', async () => {
+  assert.equal(isUndetachedBackgroundLaunch('nohup python3 app.py >/tmp/a.log 2>&1 &'), true)
+  assert.equal(isUndetachedBackgroundLaunch('nohup python3 -m http.server 8080 \\\n  >/tmp/a.log 2>&1 &'), true)
+  assert.equal(isUndetachedBackgroundLaunch('python3 app.py >/tmp/a.log 2>&1 &'), true)
+  assert.equal(isUndetachedBackgroundLaunch('setsid python3 app.py </dev/null >/tmp/a.log 2>&1 &'), false)
+  assert.equal(isUndetachedBackgroundLaunch('python3 test.py && echo ok'), false)
+
+  const ctx = createMockCtx()
+  apply(ctx, { enableEnvBootstrap: false, enableDaemonDetachGuard: true })
+  const agent = createMockAgent()
+
+  const rSync = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'python3 test.py' } },
+    { isError: false, content: [{ type: 'text', text: 'ok' }] },
+  )
+  assert.equal(rSync.additionalContexts.length, 0)
+
+  const rNohup = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'nohup python3 app.py >/tmp/a.log 2>&1 &' } },
+    { isError: false, content: [{ type: 'text', text: '' }] },
+  )
+  assert.equal(rNohup.additionalContexts.length, 1)
+  assert.match(rNohup.additionalContexts[0].content[0].text, /\[daemon-detach\]/)
+
+  // Does not fire twice in same turn
+  const rNohup2 = await ctx.emitPostExecute(
+    { agent, name: 'bash', arguments: { command: 'nohup python3 other.py >/tmp/b.log 2>&1 &' } },
+    { isError: false, content: [{ type: 'text', text: '' }] },
+  )
+  assert.equal(rNohup2.additionalContexts.length, 0)
+
+  // Also catches plain nohup/& written into a .sh script via write tool
+  const ctx2 = createMockCtx()
+  apply(ctx2, { enableEnvBootstrap: false, enableDaemonDetachGuard: true })
+  const agent2 = createMockAgent()
+  const rSh = await ctx2.emitPostExecute(
+    { agent: agent2, name: 'write', arguments: { path: '/tmp/start.sh', content: '#!/bin/bash\nnohup python3 -m http.server 8080 >/tmp/w.log 2>&1 &\n' } },
+    { isError: false, content: [{ type: 'text', text: 'Created file' }] },
+  )
+  assert.equal(rSh.additionalContexts.length, 1)
+  assert.match(rSh.additionalContexts[0].content[0].text, /\[daemon-detach\]/)
 })

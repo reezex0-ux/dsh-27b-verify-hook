@@ -492,6 +492,20 @@ export function buildEditFailureHint(absPath, args) {
   }
 }
 
+export function isUndetachedBackgroundLaunch(command) {
+  if (typeof command !== 'string' || !command.trim()) return false
+  // Join shell backslash-newline continuations before matching line-scoped background launches
+  const normalized = command.replace(/\\\r?\n/g, ' ')
+  if (/\b(?:setsid|start-stop-daemon|systemctl|supervisord)\b/.test(normalized)) return false
+  // Plain `nohup ... &` (blocks SIGHUP only; stays in shell process group and dies on SIGTERM at session exit)
+  if (/(?:^|[;&\n])\s*nohup\b[^;\n]*&\s*(?:$|[;\n])/m.test(normalized)) return true
+  // Redirected background runtime/server process `&` without setsid
+  if (/(?:^|[;&\n])[^;\n]*\b(?:python3?|node|uvicorn|gunicorn|flask|ruby|php|go\s+run|java)\b[^;\n]*(?:>|2>&1)[^;\n]*&\s*(?:$|[;\n])/m.test(normalized)) {
+    return true
+  }
+  return false
+}
+
 export function extractBashWritePaths(cmdStr) {
   if (typeof cmdStr !== 'string' || !cmdStr.trim()) return []
   const firstLine = cmdStr.split(/\r?\n/, 1)[0]
@@ -683,6 +697,7 @@ function makeAgentState() {
     stepCount: 0,
     editCount: 0,
     preStopVerifyEmitted: false,
+    daemonDetachHinted: false,
     failingInlineEditCount: 0,
     emptyRecoveries: 0,
     truncationRecoveries: 0,
@@ -728,6 +743,7 @@ export function apply(ctx, rawConfig = {}) {
     paceMidStep: rawConfig.paceMidStep ?? 14,
     paceLateStep: rawConfig.paceLateStep ?? 22,
     enablePreStopVerify: rawConfig.enablePreStopVerify !== false,
+    enableDaemonDetachGuard: rawConfig.enableDaemonDetachGuard !== false,
     preStopMinSteps: rawConfig.preStopMinSteps ?? 15,
     preStopMinEdits: rawConfig.preStopMinEdits ?? 3,
     bootstrapMaxEntries: rawConfig.bootstrapMaxEntries ?? MAX_BOOTSTRAP_ENTRIES,
@@ -768,6 +784,7 @@ export function apply(ctx, rawConfig = {}) {
       st.stepCount = 0
       st.editCount = 0
       st.preStopVerifyEmitted = false
+      st.daemonDetachHinted = false
       st.emptyRecoveries = 0
       st.truncationRecoveries = 0
       st.repeatRecoveries = 0
@@ -1078,6 +1095,22 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
 
+      if (
+        cfg.enableDaemonDetachGuard &&
+        !st.daemonDetachHinted &&
+        !failure.failed &&
+        !result?.isError &&
+        isUndetachedBackgroundLaunch(cmdStr)
+      ) {
+        st.daemonDetachHinted = true
+        notices.push(
+          makeNotice(
+            '[daemon-detach] A background process launched with plain `nohup ... &` or `&` stays in this shell process group and will be terminated when the agent session exits. If this service must persist after the session finishes, restart it in a detached session (e.g. `setsid <cmd> </dev/null >/var/log/service.log 2>&1 &`) or via a proper daemon/service manager.',
+            'undetached background daemon guard',
+          ),
+        )
+      }
+
       if (notices.length === 0) return downstream
       return {
         ...downstream,
@@ -1147,6 +1180,19 @@ export function apply(ctx, rawConfig = {}) {
       st.postErrorExploreCount = 0
       st.postErrorStallEmitted = false
       notices.push(makeNotice(`[auto-check] ${checkErr}`, 'syntax check failed'))
+    }
+    if (cfg.enableDaemonDetachGuard && !st.daemonDetachHinted) {
+      const writtenText = String(exec.arguments?.content ?? exec.arguments?.new_string ?? '')
+      const isShellScript = /\.sh$/i.test(rawPath) || /^#!\s*\S*\b(?:ba|da|z)?sh\b/.test(writtenText)
+      if (isShellScript && isUndetachedBackgroundLaunch(writtenText)) {
+        st.daemonDetachHinted = true
+        notices.push(
+          makeNotice(
+            '[daemon-detach] This shell script launches a background process with plain `nohup ... &` or `&`, which stays in the agent shell process group and will be terminated when the session exits. If the service must persist after this session ends, launch it in a detached session (e.g. `setsid <cmd> </dev/null >/var/log/service.log 2>&1 &`) or via a proper daemon/service manager.',
+            'undetached background daemon in script',
+          ),
+        )
+      }
     }
 
     if (notices.length === 0) return downstream
