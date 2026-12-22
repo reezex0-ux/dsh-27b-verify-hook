@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 import { auditCandidate } from '../meta-harness/lib/audit.mjs'
 import { renderCandidatePatch } from '../meta-harness/lib/patch.mjs'
+import { aggregateTrials, evaluateRegressionGate, formatRegressionReport } from '../meta-harness/lib/regression.mjs'
 import { buildProposerSandbox } from '../meta-harness/lib/proposer.mjs'
 import {
   computeParetoFrontier,
@@ -235,4 +236,96 @@ test('proposer sandbox physically excludes bench/ and heldout/ while enabling un
     if (sandbox) rmSync(sandbox, { recursive: true, force: true })
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('aggregateTrials computes pass@k, pass^k, and averaged efficiency metrics', () => {
+  const mkTrial = (t1Pass, t2Pass, elapsedS, tokens) => ({
+    tasks: ['A', 'B'],
+    passed: (t1Pass ? 1 : 0) + (t2Pass ? 1 : 0),
+    total: 2,
+    passRate: ((t1Pass ? 1 : 0) + (t2Pass ? 1 : 0)) / 2,
+    elapsedS,
+    steps: 10,
+    totalTokens: tokens,
+    totalToolErrors: 0,
+    results: [
+      { id: 'A', passed: t1Pass ? 1 : 0, total: 1, elapsedS: elapsedS / 2, steps: 5, totalTokens: tokens / 2, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 90, notices: {} },
+      { id: 'B', passed: t2Pass ? 1 : 0, total: 1, elapsedS: elapsedS / 2, steps: 5, totalTokens: tokens / 2, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 80, notices: {} },
+    ],
+  })
+  // A passes 3/3 (pass^3=1), B passes 1/3 (pass@3=1, pass^3=0)
+  const agg = aggregateTrials([
+    mkTrial(true, true, 100, 50000),
+    mkTrial(true, false, 110, 60000),
+    mkTrial(true, false, 120, 70000),
+  ])
+  assert.equal(agg.trials, 3)
+  assert.equal(agg.passAtK, 1)
+  assert.equal(agg.passPowK, 0.5)
+  assert.equal(agg.elapsedS, 110)
+  assert.equal(agg.totalTokens, 60000)
+  assert.equal(agg.avgCachePct, 85)
+})
+
+test('evaluateRegressionGate catches Pass->Fail flip even when aggregate passRate is unchanged, plus efficiency/noise/cache regressions', () => {
+  const base = {
+    tasks: ['T1', 'T2'],
+    passed: 1,
+    total: 2,
+    passRate: 0.5,
+    elapsedS: 100,
+    steps: 12,
+    totalTokens: 100000,
+    totalToolErrors: 0,
+    results: [
+      { id: 'T1', passed: 1, total: 1, elapsedS: 40, steps: 5, totalTokens: 40000, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 90, notices: { envBootstrap: 1 } },
+      { id: 'T2', passed: 0, total: 1, elapsedS: 60, steps: 7, totalTokens: 60000, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 90, notices: { envBootstrap: 1 } },
+    ],
+  }
+  // Same 0.5 passRate, but T1 flipped Pass->Fail, latency +50%, toolErr +1, cache dropped 20pp, and pace fired on fast passing T2
+  const badCand = {
+    tasks: ['T1', 'T2'],
+    passed: 1,
+    total: 2,
+    passRate: 0.5,
+    elapsedS: 150,
+    steps: 20,
+    totalTokens: 160000,
+    totalToolErrors: 1,
+    results: [
+      { id: 'T1', passed: 0, total: 1, elapsedS: 90, steps: 12, totalTokens: 100000, totalToolErrors: 1, repetitionHits: 1, maxTokensHits: 0, cachePct: 70, notices: { envBootstrap: 1 } },
+      { id: 'T2', passed: 1, total: 1, elapsedS: 60, steps: 8, totalTokens: 60000, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 70, notices: { envBootstrap: 1, pace: 1 } },
+    ],
+  }
+  const rep = evaluateRegressionGate(badCand, base)
+  assert.equal(rep.ok, false)
+  const axes = new Set(rep.violations.map((v) => v.axis))
+  assert.ok(axes.has('pass-to-fail'))
+  assert.ok(axes.has('latency'))
+  assert.ok(axes.has('tokens'))
+  assert.ok(axes.has('steps'))
+  assert.ok(axes.has('tool-errors'))
+  assert.ok(axes.has('repetition'))
+  assert.ok(axes.has('kv-cache'))
+  assert.ok(axes.has('zero-noise'))
+  assert.ok(formatRegressionReport(rep).includes('REJECTED'))
+
+  // Clean candidate sliced against larger baseline passes all gates
+  const cleanCand = {
+    tasks: ['T1'],
+    passed: 1,
+    total: 1,
+    passRate: 1,
+    elapsedS: 44,
+    steps: 5,
+    totalTokens: 42000,
+    totalToolErrors: 0,
+    results: [
+      { id: 'T1', passed: 1, total: 1, elapsedS: 44, steps: 5, totalTokens: 42000, totalToolErrors: 0, repetitionHits: 0, maxTokensHits: 0, cachePct: 88, notices: { envBootstrap: 1 } },
+    ],
+  }
+  const okRep = evaluateRegressionGate(cleanCand, base)
+  assert.equal(okRep.ok, true)
+  assert.equal(okRep.violations.length, 0)
+  assert.ok(formatRegressionReport(okRep).includes('PASS'))
 })

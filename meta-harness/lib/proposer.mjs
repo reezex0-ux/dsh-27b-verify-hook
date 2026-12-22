@@ -31,7 +31,7 @@ export function buildProposerSandbox({ repoRoot, parentHarnessDir, storeRoot, it
   writeFileSync(join(sandbox, 'test', 'verify-hook.test.mjs'), rewrittenTest, 'utf8')
 
   cpSync(join(repoRoot, 'meta-harness', 'mh.mjs'), join(sandbox, 'tools', 'mh.mjs'))
-  for (const mod of ['store.mjs', 'trace.mjs', 'audit.mjs', 'patch.mjs', 'proposer.mjs']) {
+  for (const mod of ['store.mjs', 'trace.mjs', 'regression.mjs', 'audit.mjs', 'patch.mjs', 'proposer.mjs']) {
     const src = join(repoRoot, 'meta-harness', 'lib', mod)
     if (existsSync(src)) cpSync(src, join(sandbox, 'tools', 'lib', mod))
   }

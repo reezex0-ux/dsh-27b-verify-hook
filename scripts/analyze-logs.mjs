@@ -65,6 +65,7 @@ export function analyzeLogText(text, label = 'log') {
       envBootstrap: 0,
       hangTimeout: 0,
       pace: 0,
+      preStopVerify: 0,
     },
     finalReason: null,
   }
@@ -93,6 +94,7 @@ export function analyzeLogText(text, label = 'log') {
     if (rawStr.includes('[env-bootstrap]')) stats.notices.envBootstrap += 1
     if (rawStr.includes('[hang-timeout]')) stats.notices.hangTimeout += 1
     if (rawStr.includes('[pace]')) stats.notices.pace += 1
+    if (rawStr.includes('[pre-stop-verify]')) stats.notices.preStopVerify += 1
 
     const t = d.type
     if (t === 'status' && d.phase === 'step_start') {

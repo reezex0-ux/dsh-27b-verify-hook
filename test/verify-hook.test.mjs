@@ -498,3 +498,84 @@ test('pace guard stays silent on short runs and fires once at mid and late step 
   const d8 = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 8 }, base)
   assert.equal(d8.messages.length, 1)
 })
+
+test('pace guard honors DSH_TURN_BUDGET_S wall-clock ratio instead of firing early on step count', async () => {
+  const prev = process.env.DSH_TURN_BUDGET_S
+  try {
+    process.env.DSH_TURN_BUDGET_S = '900'
+    const ctx = createMockCtx()
+    apply(ctx, { enableEnvBootstrap: false, enablePaceGuard: true, paceMidStep: 4, paceLateStep: 7 })
+    const agent = { cwd: process.cwd() }
+    const base = { kind: 'allow', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+
+    await ctx.emitPreStep({ agent, messages: [{ source: { kind: 'user' } }], turn: 1, step: 1 }, base)
+    for (let s = 2; s <= 25; s++) {
+      const d = await ctx.emitPreStep({ agent, messages: [], turn: 1, step: s }, base)
+      assert.equal(d.messages.length, 1, `should not fire early pace notice on step ${s} with 900s budget`)
+    }
+  } finally {
+    if (prev === undefined) delete process.env.DSH_TURN_BUDGET_S
+    else process.env.DSH_TURN_BUDGET_S = prev
+  }
+})
+
+test('Gate 4 pre-stop-verify stays silent on short/low-edit tasks and fires once on non-trivial multi-edit work', async () => {
+  const prev = process.env.DSH_TURN_BUDGET_S
+  delete process.env.DSH_TURN_BUDGET_S
+  try {
+    const ctx = createMockCtx()
+    apply(ctx, { enableEnvBootstrap: false, enablePaceGuard: false, enablePreStopVerify: true, preStopMinSteps: 5, preStopMinEdits: 2 })
+    const agent = createMockAgent()
+    const base = { kind: 'allow', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+
+    // Short task (step 3, 2 edits): should stay silent
+    await ctx.emitPreStep({ agent, messages: [{ source: { kind: 'user' } }], turn: 1, step: 1 }, base)
+    await ctx.emitPostExecute({ agent, name: 'edit', arguments: { path: 'a.txt' } }, { isError: false, content: [{ type: 'text', text: 'ok' }] })
+    await ctx.emitPostExecute({ agent, name: 'edit', arguments: { path: 'a.txt' } }, { isError: false, content: [{ type: 'text', text: 'ok' }] })
+    await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 3 }, base)
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text_delta', text: 'Done' } } })
+    await ctx.emit('agent/turn-stopping', { agent, turn: 1 })
+    assert.equal(agent.steered.length, 0, 'should not fire below preStopMinSteps')
+
+    // Non-trivial task (step 5, 2 edits): should fire ONCE
+    await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 5 }, base)
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text_delta', text: 'Done' } } })
+    await ctx.emit('agent/turn-stopping', { agent, turn: 1 })
+    assert.equal(agent.steered.length, 1)
+    assert.match(agent.steered[0].content[0].text, /\[pre-stop-verify\]/)
+
+    // Second stop attempt on same turn: must NOT fire again
+    await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 6 }, base)
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text_delta', text: 'Really done' } } })
+    await ctx.emit('agent/turn-stopping', { agent, turn: 1 })
+    assert.equal(agent.steered.length, 1)
+  } finally {
+    if (prev !== undefined) process.env.DSH_TURN_BUDGET_S = prev
+  }
+})
+
+test('Gate 4 pre-stop-verify skips when wall-clock budget is nearly exhausted', async () => {
+  const prev = process.env.DSH_TURN_BUDGET_S
+  try {
+    process.env.DSH_TURN_BUDGET_S = '0.001'
+    const ctx = createMockCtx()
+    apply(ctx, { enableEnvBootstrap: false, enablePaceGuard: false, enablePreStopVerify: true, preStopMinSteps: 2, preStopMinEdits: 1 })
+    const agent = createMockAgent()
+    const base = { kind: 'allow', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+
+    await ctx.emitPreStep({ agent, messages: [{ source: { kind: 'user' } }], turn: 1, step: 1 }, base)
+    await ctx.emitPostExecute({ agent, name: 'write', arguments: { path: 'a.txt' } }, { isError: false, content: [{ type: 'text', text: 'ok' }] })
+    await new Promise((r) => setTimeout(r, 15))
+    await ctx.emitPreStep({ agent, messages: [], turn: 1, step: 2 }, base)
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', turn: 1 } })
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text_delta', text: 'Done' } } })
+    await ctx.emit('agent/turn-stopping', { agent, turn: 1 })
+    assert.equal(agent.steered.length, 0, 'should skip pre-stop-verify when >=80% budget elapsed')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_TURN_BUDGET_S
+    else process.env.DSH_TURN_BUDGET_S = prev
+  }
+})

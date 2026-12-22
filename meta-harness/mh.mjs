@@ -38,6 +38,12 @@ import {
   summarizeRunRow,
   writeRunArtifact,
 } from './lib/store.mjs'
+import {
+  TB2_REGRESSION_TASKS,
+  aggregateTrials,
+  evaluateRegressionGate,
+  formatRegressionReport,
+} from './lib/regression.mjs'
 import { formatTraceSummary, parseTraceNdjson, summarizeRunFailures } from './lib/trace.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -104,7 +110,8 @@ async function evaluateCandidate({
   parentId = null,
   proposer = 'manual',
   tasks = null,
-  timeout = 240,
+  timeout = null,
+  maxTimeout = null,
   dshBin = 'dsh',
   hypothesis = '',
   runtime = DEFAULT_RUNTIME,
@@ -112,7 +119,7 @@ async function evaluateCandidate({
   skipUnitTests = false,
 }) {
   const paths = ensureStoreDirs(REPO_ROOT)
-  const isTb2Split = split === 'tb2-train' || split === 'tb2-heldout' || split === 'tb2-all'
+  const isTb2Split = split === 'tb2-train' || split === 'tb2-heldout' || split === 'tb2-regress' || split === 'tb2-all'
   const isHeldoutSplit = split === 'heldout' || split === 'heldout2' || split === 'tb2-heldout'
   const targetRunsDir = isHeldoutSplit ? paths.heldoutRunsDir : paths.runsDir
 
@@ -156,6 +163,7 @@ async function evaluateCandidate({
     const modelInfo = await probeModelInfo(runtime.baseURL)
 
     // 5. Execute benchmark suite (native hard/hard2 OR official Terminal-Bench 2.0 Docker)
+    const effectiveHardTimeout = timeout != null && timeout > 0 ? timeout : 240
     const benchArgs = isTb2Split
       ? [
           join(REPO_ROOT, 'bench', 'run-tb2.mjs'),
@@ -163,8 +171,8 @@ async function evaluateCandidate({
           candidateDir,
           '--label',
           label,
-          '--timeout',
-          String(timeout),
+          ...(timeout != null && timeout > 0 ? ['--timeout', String(timeout)] : []),
+          ...(maxTimeout != null && maxTimeout > 0 ? ['--max-timeout', String(maxTimeout)] : []),
           '--base-url',
           runtime.baseURL,
           '--save-logs',
@@ -180,7 +188,7 @@ async function evaluateCandidate({
           '--label',
           label,
           '--timeout',
-          String(timeout),
+          String(effectiveHardTimeout),
           '--dsh',
           dshBin,
           '--save-logs',
@@ -393,7 +401,8 @@ async function cmdEval(flags) {
       parentId: flags.parent || null,
       proposer: flags.proposer || 'manual',
       tasks: flags.tasks || null,
-      timeout: Number(flags.timeout || 240),
+      timeout: flags.timeout != null ? Number(flags.timeout) : null,
+      maxTimeout: flags['max-timeout'] != null ? Number(flags['max-timeout']) : null,
       dshBin: flags.dsh || 'dsh',
       hypothesis,
       runtime: {
@@ -411,7 +420,8 @@ async function cmdEvolve(flags) {
   const iterations = Number(flags.iterations || 2)
   const proposer = flags.proposer || 'codex'
   const tasks = flags.tasks || null
-  const timeout = Number(flags.timeout || 240)
+  const timeout = flags.timeout != null ? Number(flags.timeout) : null
+  const maxTimeout = flags['max-timeout'] != null ? Number(flags['max-timeout']) : null
   const proposerTimeout = Number(flags['proposer-timeout'] || 300)
   const dshBin = flags.dsh || 'dsh'
   const runtime = {
@@ -434,6 +444,7 @@ async function cmdEvolve(flags) {
         proposer: 'seed',
         tasks,
         timeout,
+        maxTimeout,
         dshBin,
         hypothesis: '# Baseline Seed\n\nInitial evaluation of current repository harness before Meta-Harness outer loop.\n',
         runtime,
@@ -534,6 +545,7 @@ async function cmdEvolve(flags) {
         proposer,
         tasks,
         timeout,
+        maxTimeout,
         dshBin,
         hypothesis: proposal.hypothesis || `# Iteration ${iter}\n\n(proposer did not write hypothesis.md)\n`,
         runtime,
@@ -556,10 +568,103 @@ async function cmdEvolve(flags) {
   }
 }
 
+function buildPolicyFromFlags(flags, defaults = {}) {
+  const p = { ...defaults }
+  if (flags['max-latency-pct'] != null) p.maxLatencyRegressionPct = Number(flags['max-latency-pct'])
+  if (flags['max-token-pct'] != null) p.maxTokenRegressionPct = Number(flags['max-token-pct'])
+  if (flags['max-step-pct'] != null) p.maxStepRegressionPct = Number(flags['max-step-pct'])
+  if (flags['max-p2f'] != null) p.maxPassToFail = Number(flags['max-p2f'])
+  if (flags['max-cache-drop'] != null) p.maxCacheDropPct = Number(flags['max-cache-drop'])
+  if (flags['no-zero-noise']) p.checkZeroNoise = false
+  return p
+}
+
+async function runMultiTrialEval(evalOpts, trials = 1) {
+  const k = Math.max(1, Number(trials || 1))
+  const runs = []
+  for (let i = 1; i <= k; i++) {
+    const trialLabel = k > 1 ? `${evalOpts.label}-t${i}` : evalOpts.label
+    if (k > 1) console.log(`\n--- Trial ${i}/${k} [${trialLabel}] ---`)
+    const res = await evaluateCandidate({ ...evalOpts, label: trialLabel })
+    if (!res.ok) return { ok: false, runs }
+    runs.push(res)
+  }
+  return {
+    ok: true,
+    runs,
+    agg: aggregateTrials(runs.map((r) => r.scores)),
+  }
+}
+
+async function cmdRegress(flags) {
+  const paths = ensureStoreDirs(REPO_ROOT)
+  const candDir = flags.candidate ? resolve(flags.candidate) : null
+  const split = flags.split || 'tb2-regress'
+  const tasks = flags.tasks || (split === 'tb2-regress' ? TB2_REGRESSION_TASKS.join(',') : null)
+  const trials = Math.max(1, Number(flags.trials || 1))
+  const timeout = flags.timeout != null ? Number(flags.timeout) : null
+  const maxTimeout = flags['max-timeout'] != null ? Number(flags['max-timeout']) : null
+  const dshBin = flags.dsh || 'dsh'
+  const runtime = {
+    ...DEFAULT_RUNTIME,
+    baseURL: flags['base-url'] || DEFAULT_RUNTIME.baseURL,
+  }
+
+  let baseScores = null
+  let baseLabel = null
+  if (flags.baseline) {
+    const baseRun = loadRun(paths.runsDir, flags.baseline) || loadRun(paths.heldoutRunsDir, flags.baseline)
+    if (!baseRun) {
+      console.error(`Baseline run not found: ${flags.baseline}`)
+      process.exit(1)
+    }
+    baseScores = baseRun.scores
+    baseLabel = baseRun.runId
+  }
+
+  let tempSeed = null
+  try {
+    const targetDir = candDir || (tempSeed = ensureBaselineSeedDir(REPO_ROOT))
+    console.log(`=== Fast Regression Suite [split=${split}, trials=${trials}${baseLabel ? `, baseline=${baseLabel}` : ''}] ===`)
+    const res = await runMultiTrialEval(
+      {
+        candidateDir: targetDir,
+        split,
+        label: flags.label || 'regress',
+        parentId: baseLabel,
+        proposer: flags.proposer || 'manual',
+        tasks,
+        timeout,
+        maxTimeout,
+        dshBin,
+        hypothesis: `Regression verification on ${split} (k=${trials}${baseLabel ? `, baseline=${baseLabel}` : ''}).\n`,
+        runtime,
+      },
+      trials,
+    )
+    if (!res.ok) process.exit(1)
+
+    const policy = buildPolicyFromFlags(flags, {
+      minPassRate: baseScores ? null : 1.0,
+      checkZeroNoise: true,
+    })
+    const report = evaluateRegressionGate(res.agg, baseScores, policy)
+    console.log('\n' + formatRegressionReport(report))
+
+    const lastRun = res.runs[res.runs.length - 1]
+    if (lastRun?.runDir) {
+      writeFileSync(join(lastRun.runDir, 'regression.json'), JSON.stringify(report, null, 2) + '\n', 'utf8')
+    }
+    if (!report.ok) process.exit(1)
+  } finally {
+    if (tempSeed) rmSync(tempSeed, { recursive: true, force: true })
+  }
+}
+
 async function cmdPromote(positional, flags) {
   const runId = positional[0]
   if (!runId) {
-    console.error('Usage: mh promote <runId> [--baseline <baseRunId>] [--tasks H5,H6,H9,H10] [--apply]')
+    console.error('Usage: mh promote <runId> [--baseline <baseRunId>] [--split heldout|heldout2|tb2-heldout] [--trials K] [--with-regress] [--apply]')
     process.exit(2)
   }
   const paths = ensureStoreDirs(REPO_ROOT)
@@ -572,23 +677,31 @@ async function cmdPromote(positional, flags) {
     ...DEFAULT_RUNTIME,
     baseURL: flags['base-url'] || DEFAULT_RUNTIME.baseURL,
   }
+  const inferredSplit = String(candRun.manifest?.split || '').startsWith('tb2-') ? 'tb2-heldout' : 'heldout'
+  const split = flags.split || inferredSplit
   const tasks = flags.tasks || null
-  const timeout = Number(flags.timeout || 240)
+  const trials = Math.max(1, Number(flags.trials || 1))
+  const timeout = flags.timeout != null ? Number(flags.timeout) : null
+  const maxTimeout = flags['max-timeout'] != null ? Number(flags['max-timeout']) : null
   const dshBin = flags.dsh || 'dsh'
 
-  console.log(`=== Blind Held-out Promotion Gate for ${runId} ===`)
-  const candHeld = await evaluateCandidate({
-    candidateDir: join(candRun.dir, 'harness'),
-    split: 'heldout',
-    label: `heldout-${runId}`,
-    parentId: runId,
-    proposer: candRun.manifest.proposer,
-    tasks,
-    timeout,
-    dshBin,
-    hypothesis: `Held-out generalization verification for train candidate ${runId}.\n`,
-    runtime,
-  })
+  console.log(`=== Blind Held-out Promotion Gate for ${runId} (split=${split}, trials=${trials}) ===`)
+  const candHeld = await runMultiTrialEval(
+    {
+      candidateDir: join(candRun.dir, 'harness'),
+      split,
+      label: `heldout-${runId}`,
+      parentId: runId,
+      proposer: candRun.manifest.proposer,
+      tasks,
+      timeout,
+      maxTimeout,
+      dshBin,
+      hypothesis: `Held-out generalization verification (${split}, k=${trials}) for train candidate ${runId}.\n`,
+      runtime,
+    },
+    trials,
+  )
   if (!candHeld.ok) process.exit(1)
 
   let baseHeld = null
@@ -598,38 +711,64 @@ async function cmdPromote(positional, flags) {
       console.error(`Baseline train run not found: ${flags.baseline}`)
       process.exit(1)
     }
-    console.log(`\n=== Evaluating Baseline ${flags.baseline} on Same Held-out Split ===`)
-    baseHeld = await evaluateCandidate({
-      candidateDir: join(baseRun.dir, 'harness'),
-      split: 'heldout',
-      label: `heldout-${flags.baseline}`,
-      parentId: flags.baseline,
-      proposer: baseRun.manifest.proposer,
-      tasks,
-      timeout,
-      dshBin,
-      hypothesis: `Held-out reference evaluation for baseline ${flags.baseline}.\n`,
-      runtime,
-    })
+    console.log(`\n=== Evaluating Baseline ${flags.baseline} on Same Held-out Split (${split}, k=${trials}) ===`)
+    baseHeld = await runMultiTrialEval(
+      {
+        candidateDir: join(baseRun.dir, 'harness'),
+        split,
+        label: `heldout-${flags.baseline}`,
+        parentId: flags.baseline,
+        proposer: baseRun.manifest.proposer,
+        tasks,
+        timeout,
+        maxTimeout,
+        dshBin,
+        hypothesis: `Held-out reference evaluation (${split}, k=${trials}) for baseline ${flags.baseline}.\n`,
+        runtime,
+      },
+      trials,
+    )
     if (!baseHeld.ok) process.exit(1)
   }
 
-  const cS = candHeld.scores
-  console.log(`\n=== Held-out Gate Summary ===`)
-  console.log(`Candidate ${runId}: ${cS.passed}/${cS.total} (${(cS.passRate * 100).toFixed(1)}%) | ${cS.elapsedS}s | ${cS.steps} steps`)
-  let passedGate = true
-  if (baseHeld) {
-    const bS = baseHeld.scores
-    console.log(`Baseline  ${flags.baseline}: ${bS.passed}/${bS.total} (${(bS.passRate * 100).toFixed(1)}%) | ${bS.elapsedS}s | ${bS.steps} steps`)
-    if (cS.passRate < bS.passRate) {
-      passedGate = false
-      console.error(`GATE REJECTED: candidate held-out passRate (${cS.passRate}) regressed below baseline (${bS.passRate}).`)
-    }
+  const policy = buildPolicyFromFlags(flags, { checkZeroNoise: false })
+  const heldoutReport = evaluateRegressionGate(candHeld.agg, baseHeld ? baseHeld.agg : null, policy)
+  console.log('\n' + formatRegressionReport(heldoutReport))
+  let passedGate = heldoutReport.ok
+
+  // Optional fast regression guardrail check before --apply
+  if (passedGate && flags['with-regress']) {
+    console.log(`\n=== Running Fast Regression Suite Before Promotion ===`)
+    const regBase = flags.baseline ? loadRun(paths.runsDir, flags.baseline)?.scores : null
+    const regCand = await runMultiTrialEval(
+      {
+        candidateDir: join(candRun.dir, 'harness'),
+        split: 'tb2-regress',
+        label: `regress-${runId}`,
+        parentId: runId,
+        proposer: candRun.manifest.proposer,
+        tasks: TB2_REGRESSION_TASKS.join(','),
+        timeout,
+        maxTimeout,
+        dshBin,
+        hypothesis: `Fast regression guardrail before promoting ${runId}.\n`,
+        runtime,
+      },
+      trials,
+    )
+    if (!regCand.ok) process.exit(1)
+    const regReport = evaluateRegressionGate(
+      regCand.agg,
+      regBase,
+      buildPolicyFromFlags(flags, { minPassRate: regBase ? null : 1.0, checkZeroNoise: true }),
+    )
+    console.log('\n' + formatRegressionReport(regReport))
+    if (!regReport.ok) passedGate = false
   }
 
   if (flags.apply) {
     if (!passedGate) {
-      console.error('Refusing --apply because held-out gate did not pass.')
+      console.error('Refusing --apply because multi-axis promotion/regression gate did not pass.')
       process.exit(1)
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
@@ -674,6 +813,8 @@ async function main() {
       return cmdTrace(positional, flags)
     case 'evolve':
       return cmdEvolve(flags)
+    case 'regress':
+      return cmdRegress(flags)
     case 'promote':
       return cmdPromote(positional, flags)
     default:
@@ -689,7 +830,8 @@ Usage:
   node meta-harness/mh.mjs failures <runId> [--task H3] [--json]
   node meta-harness/mh.mjs trace <runId> <taskId> [--step N] [--errors-only] [--tail N]
   node meta-harness/mh.mjs evolve [--iterations 2] [--proposer claude|codex|dsh] [--tasks H1,H2,H3,H4,H7,H8]
-  node meta-harness/mh.mjs promote <runId> [--baseline <baseRunId>] [--apply]`)
+  node meta-harness/mh.mjs regress [--candidate <dir>] [--baseline <baseRunId>] [--split tb2-regress] [--trials K]
+  node meta-harness/mh.mjs promote <runId> [--baseline <baseRunId>] [--split heldout|heldout2|tb2-heldout] [--trials K] [--with-regress] [--apply]`)
       process.exit(cmd ? 2 : 0)
   }
 }

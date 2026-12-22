@@ -10,6 +10,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 import { renderCandidatePatch, DEFAULT_RUNTIME } from '../meta-harness/lib/patch.mjs'
+import { TB2_REGRESSION_TASKS } from '../meta-harness/lib/regression.mjs'
 import { analyzeLogText } from '../scripts/analyze-logs.mjs'
 
 export const TB2_TRAIN_TASKS = [
@@ -40,8 +41,9 @@ function parseArgs(argv) {
     label: 'tb2-run',
     split: 'tb2-train',
     tasks: [],
-    timeout: 300,
-    verifyTimeout: 180,
+    timeout: 0, // 0 = read official [agent].timeout_sec from task.toml
+    maxTimeout: 0, // 0 = no cap
+    verifyTimeout: 0, // 0 = read official [verifier].timeout_sec from task.toml
     saveLogs: '',
     jsonOut: '',
     baseURL: DEFAULT_RUNTIME.baseURL,
@@ -56,6 +58,7 @@ function parseArgs(argv) {
     else if (a === '--split') opts.split = argv[++i]
     else if (a === '--tasks') opts.tasks = argv[++i].split(',').map((s) => s.trim()).filter(Boolean)
     else if (a === '--timeout') opts.timeout = Number(argv[++i])
+    else if (a === '--max-timeout') opts.maxTimeout = Number(argv[++i])
     else if (a === '--verify-timeout') opts.verifyTimeout = Number(argv[++i])
     else if (a === '--save-logs') opts.saveLogs = argv[++i]
     else if (a === '--json-out') opts.jsonOut = argv[++i]
@@ -64,10 +67,34 @@ function parseArgs(argv) {
   }
   if (opts.tasks.length === 0) {
     if (opts.split === 'tb2-heldout') opts.tasks = [...TB2_HELDOUT_TASKS]
+    else if (opts.split === 'tb2-regress') opts.tasks = [...TB2_REGRESSION_TASKS]
     else if (opts.split === 'tb2-all') opts.tasks = [...TB2_TRAIN_TASKS, ...TB2_HELDOUT_TASKS]
     else opts.tasks = [...TB2_TRAIN_TASKS]
   }
   return opts
+}
+
+export function readTaskToml(taskDir) {
+  const tomlPath = join(taskDir, 'task.toml')
+  const defaults = { agentTimeoutSec: 900, verifierTimeoutSec: 900, memoryMb: 2048 }
+  if (!existsSync(tomlPath)) return defaults
+  try {
+    const raw = readFileSync(tomlPath, 'utf8')
+    const secVal = (section, key) => {
+      const m = raw.match(new RegExp(`\\[${section}\\][^\\[]*?${key}\\s*=\\s*([0-9.]+)`, 's'))
+      return m ? Number(m[1]) : null
+    }
+    const agentT = secVal('agent', 'timeout_sec')
+    const verifyT = secVal('verifier', 'timeout_sec')
+    const memMb = secVal('environment', 'memory_mb')
+    return {
+      agentTimeoutSec: Number.isFinite(agentT) && agentT > 0 ? Math.ceil(agentT) : defaults.agentTimeoutSec,
+      verifierTimeoutSec: Number.isFinite(verifyT) && verifyT > 0 ? Math.ceil(verifyT) : defaults.verifierTimeoutSec,
+      memoryMb: Number.isFinite(memMb) && memMb > 0 ? Math.ceil(memMb) : defaults.memoryMb,
+    }
+  } catch {
+    return defaults
+  }
 }
 
 function ensureDockerImage(tb2Root, taskName) {
@@ -164,6 +191,14 @@ export function runTb2Benchmark(opts) {
         continue
       }
       const splitLabel = TB2_HELDOUT_TASKS.includes(taskName) ? 'heldout' : 'train'
+      const toml = readTaskToml(taskDir)
+      const taskTimeout =
+        opts.timeout > 0
+          ? opts.timeout
+          : opts.maxTimeout > 0
+            ? Math.min(toml.agentTimeoutSec, opts.maxTimeout)
+            : toml.agentTimeoutSec
+      const taskVerifyTimeout = opts.verifyTimeout > 0 ? opts.verifyTimeout : toml.verifierTimeoutSec
       const tag = ensureDockerImage(opts.tb2Root, taskName)
 
       const taskRunTmp = join(workRoot, taskName)
@@ -188,7 +223,7 @@ export function runTb2Benchmark(opts) {
             `${candMount}:/opt/mh-cand:ro`,
             tag,
             'sleep',
-            String(opts.timeout + opts.verifyTimeout + 120),
+            String(taskTimeout + taskVerifyTimeout + 120),
           ],
           { encoding: 'utf8' },
         ).trim()
@@ -207,7 +242,7 @@ export function runTb2Benchmark(opts) {
             '-e',
             'DSH_HOOK_TRACE=1',
             '-e',
-            `DSH_TURN_BUDGET_S=${opts.timeout}`,
+            `DSH_TURN_BUDGET_S=${taskTimeout}`,
             cid,
             'bash',
             '-c',
@@ -215,7 +250,7 @@ export function runTb2Benchmark(opts) {
           ],
           {
             encoding: 'utf8',
-            timeout: opts.timeout * 1000,
+            timeout: taskTimeout * 1000,
             maxBuffer: 40 * 1024 * 1024,
             stdio: ['ignore', 'pipe', 'pipe'],
           },
@@ -239,7 +274,7 @@ export function runTb2Benchmark(opts) {
           ['exec', cid, 'bash', '-lc', 'mkdir -p /logs/verifier && bash /tests/test.sh'],
           {
             encoding: 'utf8',
-            timeout: opts.verifyTimeout * 1000,
+            timeout: taskVerifyTimeout * 1000,
             maxBuffer: 15 * 1024 * 1024,
             stdio: ['ignore', 'pipe', 'pipe'],
           },
@@ -257,6 +292,8 @@ export function runTb2Benchmark(opts) {
           id: taskName,
           split: splitLabel,
           name: taskName,
+          timeoutSec: taskTimeout,
+          verifyTimeoutSec: taskVerifyTimeout,
           elapsedS,
           passed: score.passed,
           total: score.total,
@@ -296,7 +333,7 @@ export function runTb2Benchmark(opts) {
         const n = stats.notices
         const subStr = score.subTotal != null ? ` (pytest ${score.subPassed}/${score.subTotal})` : ''
         console.log(
-          `  [${splitLabel}] ${taskName}: ${score.passed}/${score.total}${subStr} | ${elapsedS}s | steps=${stats.steps} calls=${totalCalls} editErr=${editErrs} rep=${stats.repetitionHits} maxTok=${stats.maxTokensHits} to=${timedOut ? 1 : 0} | notices(boot=${n.envBootstrap},chk=${n.autoCheck},heal=${n.editHeal},loop=${n.loopHint},miss=${n.missingArtifact + n.missingDep},adapt=${n.failureAdapt},stall=${n.postErrorStall},rec=${n.recovery})`,
+          `  [${splitLabel}] ${taskName}: ${score.passed}/${score.total}${subStr} | ${elapsedS}s/${taskTimeout}s | steps=${stats.steps} calls=${totalCalls} editErr=${editErrs} rep=${stats.repetitionHits} maxTok=${stats.maxTokensHits} to=${timedOut ? 1 : 0} | notices(boot=${n.envBootstrap},chk=${n.autoCheck},heal=${n.editHeal},loop=${n.loopHint},miss=${n.missingArtifact + n.missingDep},adapt=${n.failureAdapt},stall=${n.postErrorStall},pace=${n.pace || 0},psv=${n.preStopVerify || 0},rec=${n.recovery})`,
         )
         if (score.passed === 0 && score.detail) {
           console.log(`      FAIL_DETAIL: ${score.detail.slice(0, 260)}`)

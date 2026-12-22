@@ -680,6 +680,9 @@ function makeAgentState() {
     turnStartMs: 0,
     paceMidEmitted: false,
     paceLateEmitted: false,
+    stepCount: 0,
+    editCount: 0,
+    preStopVerifyEmitted: false,
     failingInlineEditCount: 0,
     emptyRecoveries: 0,
     truncationRecoveries: 0,
@@ -724,6 +727,9 @@ export function apply(ctx, rawConfig = {}) {
     enablePaceGuard: rawConfig.enablePaceGuard !== false,
     paceMidStep: rawConfig.paceMidStep ?? 14,
     paceLateStep: rawConfig.paceLateStep ?? 22,
+    enablePreStopVerify: rawConfig.enablePreStopVerify !== false,
+    preStopMinSteps: rawConfig.preStopMinSteps ?? 15,
+    preStopMinEdits: rawConfig.preStopMinEdits ?? 3,
     bootstrapMaxEntries: rawConfig.bootstrapMaxEntries ?? MAX_BOOTSTRAP_ENTRIES,
     bootstrapMaxChars: rawConfig.bootstrapMaxChars ?? MAX_BOOTSTRAP_CHARS,
     bootstrapLargeFileBytes: rawConfig.bootstrapLargeFileBytes ?? LARGE_FILE_BYTES,
@@ -756,6 +762,12 @@ export function apply(ctx, rawConfig = {}) {
   function resetTurn(st, turn) {
     if (st.turn !== turn) {
       st.turn = turn
+      st.turnStartMs = Date.now()
+      st.paceMidEmitted = false
+      st.paceLateEmitted = false
+      st.stepCount = 0
+      st.editCount = 0
+      st.preStopVerifyEmitted = false
       st.emptyRecoveries = 0
       st.truncationRecoveries = 0
       st.repeatRecoveries = 0
@@ -870,6 +882,9 @@ export function apply(ctx, rawConfig = {}) {
     if (hasUserMsg) {
       resetTurn(st, turn)
     }
+    if (Number.isFinite(step) && step > st.stepCount) {
+      st.stepCount = step
+    }
 
     const decision = await next()
     if (
@@ -908,11 +923,11 @@ export function apply(ctx, rawConfig = {}) {
       const budgetS = Number(process.env.DSH_TURN_BUDGET_S || 0)
       const hitLate =
         !st.paceLateEmitted &&
-        ((budgetS > 0 && elapsedS >= budgetS * 0.8) || step >= cfg.paceLateStep)
+        (budgetS > 0 ? elapsedS >= budgetS * 0.8 : step >= cfg.paceLateStep)
       const hitMid =
         !hitLate &&
         !st.paceMidEmitted &&
-        ((budgetS > 0 && elapsedS >= budgetS * 0.55) || step >= cfg.paceMidStep)
+        (budgetS > 0 ? elapsedS >= budgetS * 0.55 : step >= cfg.paceMidStep)
 
       if (hitLate) {
         st.paceLateEmitted = true
@@ -1003,6 +1018,7 @@ export function apply(ctx, rawConfig = {}) {
       if (bashWritten.length > 0 || isLikelyBashWrite(cmdStr)) {
         resetUnmodifiedBashLoop(st)
         if (!failure.failed) {
+          st.editCount += 1
           resetErrorCycle(st)
           st.failingInlineEditCount = 0
         } else {
@@ -1118,6 +1134,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!EDIT_TOOL_RE.test(exec.name)) return downstream
 
     const rawPath = extractFilePath(exec.arguments)
+    st.editCount += 1
     resetUnmodifiedBashLoop(st)
     resetErrorCycle(st)
     if (!rawPath) return downstream
@@ -1182,6 +1199,30 @@ export function apply(ctx, rawConfig = {}) {
         ),
       )
       return
+    }
+
+    // Gate 4: single-shot pre-stop edge-case / differential self-verification for non-trivial multi-edit work
+    if (
+      cfg.enablePreStopVerify &&
+      !st.preStopVerifyEmitted &&
+      st.stepHasText &&
+      !st.stepHasToolCall &&
+      st.stepCount >= cfg.preStopMinSteps &&
+      st.editCount >= cfg.preStopMinEdits
+    ) {
+      const budgetS = Number(process.env.DSH_TURN_BUDGET_S || 0)
+      const elapsedS = st.turnStartMs ? (Date.now() - st.turnStartMs) / 1000 : 0
+      const nearBudget = st.paceLateEmitted || (budgetS > 0 && elapsedS >= budgetS * 0.8)
+      if (!nearBudget) {
+        st.preStopVerifyEmitted = true
+        agent.steer(
+          makeNotice(
+            '[pre-stop-verify] Before finalizing this multi-step implementation, do not rely solely on a small provided sample test. Run a quick /tmp edge-case and differential stress test covering boundary conditions, illegal or forbidden state transitions, flag/bitmask combinations, and diverse randomized inputs exercising dozens of deep/non-trivial states rather than only trivial initial states (comparing against any installed reference library/oracle if available). Fix any discrepancies found, re-verify, and then conclude concisely.',
+            'pre-stop edge-case verification',
+          ),
+        )
+        return
+      }
     }
   })
 }
